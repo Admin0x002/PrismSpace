@@ -84,6 +84,7 @@
     <string name="lz_set_governance_usb">禁止 USB 传输空间数据</string>
     <string name="lz_set_governance_debug">禁止空间内调试</string>
     <string name="lz_set_governance_accounts">禁止空间内添加账户</string>
+    <string name="lz_set_governance_reading">正在从双开空间读取当前状态…</string>
     <string name="lz_set_governance_applied">已应用</string>
     <string name="lz_set_governance_refused">系统拒绝了：%1$s</string>
     <string name="lz_set_governance_error">应用失败，请确认双开空间正在运行</string>

@@ -80,6 +80,7 @@ fun SettingsScreen(onOpenSpaceTrim: () -> Unit = {}) {
     val vm: SettingsViewModel = viewModel()
     val uiState by vm.uiState.collectAsState()
     val overview by vm.overview.collectAsState()
+    val governance by vm.governance.collectAsState()
     val context = LocalContext.current
 
     LaunchedEffect(Unit) { vm.refreshCapabilities() }
@@ -269,18 +270,20 @@ fun SettingsScreen(onOpenSpaceTrim: () -> Unit = {}) {
                     modifier = Modifier.padding(horizontal = PrismSpacing.Lg, vertical = PrismSpacing.Sm),
                 )
                 ISOLATION_SWITCHES.forEach { (name, labelRes) ->
-                    val checked = state?.governance?.get(name) == true
                     SwitchRow(
                         title = stringResource(labelRes),
-                        summary = null,
+                        summary = if (governance.loaded) null
+                        else stringResource(R.string.lz_set_governance_reading),
                         leadingIcon = PrismIcons.Shield,
-                        checked = checked,
-                        enabled = state?.spaceUsability == com.yzddmr6.prismspace.prism.compose.space.SpaceUsability.Usable,
+                        checked = governance.effective[name] == true,
+                        // Until the profile answers, the switch must not look "off" — it would lie.
+                        enabled = governance.loaded &&
+                            state?.spaceUsability == com.yzddmr6.prismspace.prism.compose.space.SpaceUsability.Usable,
                         onCheckedChange = { vm.setGovernance(context, name, it) },
                     )
                 }
-                if (state?.governanceRefused?.isNotEmpty() == true) Text(
-                    text = stringResource(R.string.lz_set_governance_refused, state!!.governanceRefused.joinToString(", ")),
+                if (governance.refused.isNotEmpty()) Text(
+                    text = stringResource(R.string.lz_set_governance_refused, governance.refused.joinToString(", ")),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                     modifier = Modifier.padding(horizontal = PrismSpacing.Lg, vertical = PrismSpacing.Sm),

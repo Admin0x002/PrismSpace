@@ -103,9 +103,6 @@ data class SettingsUiModel(
     val spaceActionEnabled: Boolean = true,
     // Profiles with our package that are neither provisioned nor the primary (diagnostic row only).
     val surplusProfileIds: List<Int> = emptyList(),
-    /** 跨空间隔离策略: effective state per policy name, read from the profile. */
-    val governance: Map<String, Boolean> = emptyMap(),
-    val governanceRefused: List<String> = emptyList(),
 ) {
     val spaceSuspended: Boolean get() = spaceFreezeState == SpaceFreezeState.Frozen
 }
@@ -223,6 +220,17 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     private val bridgeHealthRepo: BridgeHealthRepository by lazy { BridgeHealthRepository(getApplication()) }
     private val stateRepo: SpaceStateRepository by lazy { SpaceStateRepository(getApplication()) }
     private val capRepo: CapabilityRepository by lazy { CapabilityRepositoryProvider.get(getApplication()) }
+
+    /** 跨空间隔离策略: kept outside [uiState] because buildUiModel() rebuilds that object wholesale. */
+    data class GovernanceState(
+        val effective: Map<String, Boolean> = emptyMap(),
+        val refused: List<String> = emptyList(),
+        /** False until the first successful read, so switches show "reading" rather than "off". */
+        val loaded: Boolean = false,
+    )
+
+    private val _governance = MutableStateFlow(GovernanceState())
+    val governance: StateFlow<GovernanceState> = _governance
 
     private val _overview = MutableStateFlow<String?>(null)
     /** 空间占用概览 one-liner; separate from [uiState] so it cannot be lost to a render race. */
@@ -597,10 +605,7 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
             val userId = Users.profile?.toId() ?: return@launch
             val result = withContext(Dispatchers.IO) { SpaceGovernanceClient.read(context.applicationContext, userId) }
             val report = (result as? ProfileBridgeResult.Value)?.value ?: return@launch
-            _uiState.value = _uiState.value?.copy(
-                governance = report.effective,
-                governanceRefused = report.refused,
-            )
+            _governance.value = GovernanceState(report.effective, report.refused, loaded = true)
             DiagnosticLog.i(TAG, "governance read effective=${report.effective.size}")
         }
     }
@@ -609,16 +614,17 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     fun setGovernance(context: Context, policy: String, enabled: Boolean) {
         viewModelScope.launch {
             val userId = Users.profile?.toId() ?: return@launch
-            val current = _uiState.value?.governance.orEmpty()
+            val current = _governance.value.effective
             val result = withContext(Dispatchers.IO) {
                 SpaceGovernanceClient.apply(context.applicationContext, userId, current + (policy to enabled))
             }
             when (result) {
                 is ProfileBridgeResult.Value -> {
                     val report = result.value
-                    _uiState.value = _uiState.value?.copy(
-                        governance = report?.effective.orEmpty(),
-                        governanceRefused = report?.refused.orEmpty(),
+                    _governance.value = GovernanceState(
+                        effective = report?.effective.orEmpty(),
+                        refused = report?.refused.orEmpty(),
+                        loaded = report != null,
                     )
                     val refused = report?.refused.orEmpty()
                     setFeedback(

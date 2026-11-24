@@ -84,6 +84,7 @@ Both on means invisible and unusable. This hides and suspends, it does not unins
     <string name="lz_set_governance_usb">Block USB transfer of space data</string>
     <string name="lz_set_governance_debug">Block debugging inside the space</string>
     <string name="lz_set_governance_accounts">Block adding accounts in the space</string>
+    <string name="lz_set_governance_reading">Reading the current state from the space…</string>
     <string name="lz_set_governance_applied">Applied</string>
     <string name="lz_set_governance_refused">The system refused: %1$s</string>
     <string name="lz_set_governance_error">Applying failed. Check that the dual space is running.</string>
