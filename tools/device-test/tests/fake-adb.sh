@@ -41,6 +41,25 @@ if [[ "${1:-}" != "-s" || "${2:-}" != "$serial" ]]; then
 fi
 shift 2
 
+if [[ -n "${FAKE_ADB_UI_XML:-}" ]]; then
+  # A screen frozen on one captured hierarchy, for the UI library's bounded-wait tests.
+  case "$*" in
+    # FAKE_ADB_UI_ERROR: the tool fails the way HyperOS's uiautomator does ("null root node").
+    "shell uiautomator dump "*) if [[ -n "${FAKE_ADB_UI_ERROR:-}" ]]; then printf '%s\n' "$FAKE_ADB_UI_ERROR"; else cat "$FAKE_ADB_UI_XML"; fi; exit 0 ;;
+    "exec-out screencap -p") printf 'PNG-FIXTURE'; exit 0 ;;
+    "shell dumpsys activity activities") printf '  topResumedActivity=ActivityRecord{1 u0 fixture.app/.Main t1}\n'; exit 0 ;;
+    "shell input tap "*|"shell input keyevent "*) exit 0 ;;
+  esac
+fi
+
+if [[ -n "${FAKE_ADB_DEVICE_DIR:-}" ]]; then
+  # Stateful device model (see device-model.sh); falls through for static device facts.
+  source "$(dirname "${BASH_SOURCE[0]}")/device-model.sh"
+  device_model "$@"
+  code=$?
+  ((code == 99)) || exit "$code"
+fi
+
 case "$*" in
   "shell getprop ro.product.manufacturer") printf '%s\n' "Fixture" ;;
   "shell getprop ro.product.model") printf '%s\n' "Fixture Model" ;;

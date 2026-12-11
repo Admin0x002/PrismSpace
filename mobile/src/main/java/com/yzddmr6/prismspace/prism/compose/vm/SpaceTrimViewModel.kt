@@ -11,7 +11,7 @@ import com.yzddmr6.prismspace.bridge.SystemAppOverrideChange
 import com.yzddmr6.prismspace.controller.SystemAppSelectionClient
 import com.yzddmr6.prismspace.mobile.R
 import com.yzddmr6.prismspace.prism.compose.space.ProfileProcessInspector
-import com.yzddmr6.prismspace.prism.service.ProfileBridgeResult
+import com.yzddmr6.prismspace.shuttle.ShuttleOutcome
 import com.yzddmr6.prismspace.util.Users
 import com.yzddmr6.prismspace.util.Users.Companion.toId
 import kotlinx.coroutines.Dispatchers
@@ -96,16 +96,16 @@ class SpaceTrimViewModel(app: Application) : AndroidViewModel(app) {
             }
             loadProcesses(userId)
             when (val result = withContext(Dispatchers.IO) { SystemAppSelectionClient.readBlockableApps(appContext, userId) }) {
-                is ProfileBridgeResult.Value<List<BlockableAppEntry>> -> {
+                is ShuttleOutcome.Value<List<BlockableAppEntry>> -> {
                     val rows = result.value.orEmpty().map {
                         Row(
                             pkg = it.pkg,
                             label = it.label,
-                            initiallyHidden = it.hidden,
-                            initiallySuspended = it.suspended,
+                            initiallyHidden = it.hidden ?: false,
+                            initiallySuspended = it.suspended ?: false,
                             inBlocklist = it.inBlocklist,
-                            hidden = it.hidden,
-                            suspended = it.suspended,
+                            hidden = it.hidden ?: false,
+                            suspended = it.suspended ?: false,
                         )
                     }
                     _state.update { it.copy(loading = false, rows = rows, error = null) }
@@ -173,7 +173,7 @@ class SpaceTrimViewModel(app: Application) : AndroidViewModel(app) {
             }
             DiagnosticLog.i(TAG, "space trim save changes=${changes.size} result=${result.javaClass.simpleName}")
             when (result) {
-                is ProfileBridgeResult.Value<SystemAppApplyReportDto> -> {
+                is ShuttleOutcome.Value<SystemAppApplyReportDto> -> {
                     val report = result.value
                     if (report == null) {
                         _state.update { it.copy(saving = false, feedback = str(R.string.lz_trim_apply_failed), feedbackIsError = true) }

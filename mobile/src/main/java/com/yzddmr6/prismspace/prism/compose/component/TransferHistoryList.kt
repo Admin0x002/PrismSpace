@@ -1,6 +1,8 @@
 package com.yzddmr6.prismspace.prism.compose.component
 
 import android.widget.Toast
+import com.yzddmr6.prismspace.prism.failure.FailureCenter
+import com.yzddmr6.prismspace.prism.transfer.displayTitle
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -49,6 +51,12 @@ import com.yzddmr6.prismspace.prism.transfer.TransferRowModel
 import com.yzddmr6.prismspace.prism.transfer.sentenceNameRes
 import com.yzddmr6.prismspace.prism.transfer.transferRowModel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import androidx.compose.runtime.produceState
+import com.yzddmr6.prismspace.prism.transfer.ApkSuiteState
+import com.yzddmr6.prismspace.prism.transfer.TransferKind
+import com.yzddmr6.prismspace.prism.transfer.apkSuiteState
 
 /**
  * The one transfer-ledger list, shared by the main-space Files page and the dual-space entry.
@@ -64,6 +72,8 @@ internal fun TransferHistoryList(
     onClear: () -> Unit,
     onRemove: (String) -> Unit,
     onApkAction: (TransferLedgerRecord) -> Unit,
+    /** Changes when the facts behind the APK rows may have changed (space state, package lists, an install). */
+    installFactsVersion: Any? = null,
 ) {
     val context = LocalContext.current
     val activity = context.findActivity()
@@ -74,6 +84,12 @@ internal fun TransferHistoryList(
     var missingRecord by remember { mutableStateOf<TransferLedgerRecord?>(null) }
     var noViewerRecord by remember { mutableStateOf<TransferLedgerRecord?>(null) }
     var opening by remember { mutableStateOf(false) }
+    // APK suites: whether each is still to install, read from the system off the main thread.
+    val apkStates by produceState(emptyMap<String, ApkSuiteState>(), records, currentIsParent, installFactsVersion) {
+        value = withContext(Dispatchers.IO) {
+            records.filter { it.kind == TransferKind.ApkSuite }.associate { it.id to apkSuiteState(context, it, currentIsParent) }
+        }
+    }
 
     fun open(record: TransferLedgerRecord, mode: OpenMode) {
         val host = activity ?: return
@@ -94,8 +110,12 @@ internal fun TransferHistoryList(
                 ).show()
                 OpenOutcome.Missing -> missingRecord = record
                 OpenOutcome.NoViewer -> noViewerRecord = record
-                is OpenOutcome.Blocked -> Toast.makeText(context, outcome.guidance, Toast.LENGTH_LONG).show()
-                is OpenOutcome.Failed -> Toast.makeText(context, outcome.message, Toast.LENGTH_LONG).show()
+                is OpenOutcome.Unrecorded -> Toast.makeText(
+                    context,
+                    res(R.string.lz_xfer_open_unrecorded, arrayOf(res(outcome.owner.sentenceNameRes(), emptyArray()))),
+                    Toast.LENGTH_LONG,
+                ).show()
+                is OpenOutcome.Failed -> FailureCenter.report(context, outcome.failure, record.displayTitle())
             }
         }
     }
@@ -112,6 +132,7 @@ internal fun TransferHistoryList(
             }
             when (outcome) {
                 ShareOutcome.Missing -> missingRecord = record
+                is ShareOutcome.Failed -> FailureCenter.report(context, outcome.failure, record.displayTitle())
                 else -> shareOutcomeMessage(outcome, res)?.let { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
             }
         }
@@ -157,7 +178,8 @@ internal fun TransferHistoryList(
         } else {
             GroupCard {
                 records.forEach { record ->
-                    val model = transferRowModel(record, res, currentIsParent)
+                    val model = transferRowModel(record, res, currentIsParent,
+                        apkState = apkStates[record.id] ?: ApkSuiteState.Pending)
                     ActionRow(
                         title = model.title,
                         summary = model.summary,
@@ -247,8 +269,8 @@ internal fun shareOutcomeMessage(outcome: ShareOutcome, res: StringResolver): St
     ).joinToString("\n")
     ShareOutcome.Missing -> res(R.string.lz_xfer_share_missing, emptyArray())
     ShareOutcome.NoTarget -> res(R.string.lz_xfer_share_no_target, emptyArray())
-    is ShareOutcome.Blocked -> outcome.guidance
-    is ShareOutcome.Failed -> outcome.message
+    // Failures go to the failure carrier, never to a toast.
+    is ShareOutcome.Failed -> null
 }
 
 private fun skippedMessage(dropped: Int, res: StringResolver): String? =

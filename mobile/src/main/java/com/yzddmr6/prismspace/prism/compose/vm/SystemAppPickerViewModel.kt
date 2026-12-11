@@ -7,37 +7,40 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager.MATCH_UNINSTALLED_PACKAGES
 import android.os.Build
 import android.os.SystemClock
-import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.yzddmr6.prismspace.analytics.DiagnosticLog
 import com.yzddmr6.prismspace.bridge.SelectionFinish
 import com.yzddmr6.prismspace.bridge.SystemAppChoice
-import com.yzddmr6.prismspace.controller.PrismAppClones
+import com.yzddmr6.prismspace.clone.CloneSource
+import com.yzddmr6.prismspace.clone.NoPrivilege
+import com.yzddmr6.prismspace.clone.cloneExecutor
 import com.yzddmr6.prismspace.controller.SystemAppSelectionClient
-import com.yzddmr6.prismspace.data.PrismAppListProvider
 import com.yzddmr6.prismspace.data.helper.installed
 import com.yzddmr6.prismspace.mobile.R
 import com.yzddmr6.prismspace.prism.compose.nav.SYSTEM_APP_PICKER_ORIGIN_SETUP
 import com.yzddmr6.prismspace.prism.compose.nav.SYSTEM_APP_PICKER_ORIGIN_SPACE
 import com.yzddmr6.prismspace.prism.compose.nav.SystemAppPickerPrompt
+import com.yzddmr6.prismspace.prism.compose.space.SpaceSnapshot
 import com.yzddmr6.prismspace.prism.compose.space.SpaceStateRepository
 import com.yzddmr6.prismspace.prism.compose.space.SpaceUsability
 import com.yzddmr6.prismspace.prism.compose.space.spaceUsabilityFromState
-import com.yzddmr6.prismspace.prism.service.ProfileBridgeResult
+import com.yzddmr6.prismspace.shuttle.ShuttleOutcome
 import com.yzddmr6.prismspace.prism.service.SpaceIconLoader
-import com.yzddmr6.prismspace.prism.service.profileBridgeFailureMessage
+import com.yzddmr6.prismspace.failure.Failure
+import com.yzddmr6.prismspace.failure.FailureReason
+import com.yzddmr6.prismspace.prism.failure.FailureCenter
+import com.yzddmr6.prismspace.prism.failure.presentFailure
 import com.yzddmr6.prismspace.provisioning.SelectionStatus
 import com.yzddmr6.prismspace.util.LauncherAppsCompat
 import com.yzddmr6.prismspace.util.PrismLocale
 import com.yzddmr6.prismspace.util.UserHandles
-import com.yzddmr6.prismspace.util.Users
-import com.yzddmr6.prismspace.util.Users.Companion.toId
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -55,7 +58,23 @@ class SystemAppPickerViewModel(app: Application, savedState: SavedStateHandle) :
     val state: StateFlow<SystemAppPickerUiState> = _state
     val icons = SpaceIconLoader(app, viewModelScope)
 
-    init { load() }
+    init {
+        load()
+        // Re-read the space whenever its state changes (paused, resumed, locked) while the page is open.
+        viewModelScope.launch {
+            SpaceStateRepository(getApplication()).state.drop(1).collect { snapshot ->
+                val state = (snapshot as? SpaceSnapshot.Loaded)?.state ?: return@collect
+                when (val reaction = SystemAppPickerReducer.onSpaceUsability(_state.value, spaceUsabilityFromState(state, userId))) {
+                    SpaceChangeReaction.None -> Unit
+                    SpaceChangeReaction.Reload -> load()
+                    is SpaceChangeReaction.NotReady -> {
+                        DiagnosticLog.i(TAG, "picker_not_ready u=$userId usability=${reaction.reason}")
+                        _state.value = _state.value.copy(phase = SystemAppPickerPhase.NotReady(reaction.reason))
+                    }
+                }
+            }
+        }
+    }
 
     fun load() {
         _state.value = SystemAppPickerUiState()
@@ -68,7 +87,7 @@ class SystemAppPickerViewModel(app: Application, savedState: SavedStateHandle) :
                 return@launch
             }
             val result = withContext(Dispatchers.IO) { SystemAppSelectionClient.readSelection(context, userId) }
-            val selection = (result as? ProfileBridgeResult.Value)?.value
+            val selection = (result as? ShuttleOutcome.Value)?.value
             if (selection == null) {
                 DiagnosticLog.i(TAG, "picker_not_ready u=$userId usability=bridge:${result.javaClass.simpleName}")
                 _state.value = _state.value.copy(phase = SystemAppPickerPhase.NotReady("bridge"))
@@ -87,7 +106,7 @@ class SystemAppPickerViewModel(app: Application, savedState: SavedStateHandle) :
 
     fun toggle(pkg: String) { _state.value = SystemAppPickerReducer.toggle(_state.value, pkg) }
 
-    fun confirm(activity: FragmentActivity) {
+    fun confirm() {
         val current = _state.value
         if (current.phase != SystemAppPickerPhase.Ready) return
         _state.value = SystemAppPickerReducer.submitting(current)
@@ -102,27 +121,25 @@ class SystemAppPickerViewModel(app: Application, savedState: SavedStateHandle) :
             val result = withContext(Dispatchers.IO) {
                 SystemAppSelectionClient.apply(context, userId, commit.changes, SelectionFinish.Confirm)
             }
-            val report = (result as? ProfileBridgeResult.Value)?.value
+            val report = (result as? ShuttleOutcome.Value)?.value
             if (report == null) {
                 // Status is unchanged profile-side; stay here and say so instead of reporting success.
                 _state.value = SystemAppPickerReducer.committed(_state.value, success = false, confirmedStatus = null,
-                    error = profileBridgeFailureMessage(context, result, res(R.string.lz_sysapp_picker_unavailable, emptyArray())))
+                    error = pickerFailure(context, result))
                 return@launch
             }
             SystemAppSelectionClient.record(context, userId, report, chosen = current.checked)
-            val counts = if (commit.prepare.isEmpty()) BatchCloneCounts(0, 0, 0) else runBatchClone(
-                commit.prepare,
-                BatchClonePort { pkg ->
-                    val app = PrismAppListProvider.getInstance(context)[pkg, Users.parentProfile]
-                        ?: return@BatchClonePort BatchCloneResult.Failed()
-                    PrismAppClones(activity, this@SystemAppPickerViewModel, app).requestForBatch(forceNormalPreparation = true)
-                },
-                activate = {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) runCatching {
-                        Users.requestQuietModeDisabled(context, UserHandles.of(userId))
-                    }.getOrDefault(false) else false
-                },
-            )
+            // Preinstalled apps: the normal copy + user-confirmed install only, whatever the mode.
+            val counts = if (commit.prepare.isEmpty()) BatchCloneCounts(0, 0, 0) else {
+                val executor = cloneExecutor(context, NoPrivilege)
+                val labels = current.preinstalled.associate { it.pkg to it.label }
+                val sources = commit.prepare.map { pkg -> CloneSource(pkg, labels[pkg] ?: pkg, systemApp = false) }
+                runBatchClone(sources, executor::add).also { summary ->
+                    summary.failuresByReason.values.forEach { failed ->
+                        FailureCenter.report(context, failed.first().second, failed.joinToString(", ") { it.first.label })
+                    }
+                }.counts
+            }
             val enabled = report.available.count { it in current.checked }
             val absent = report.absent.count { it in current.checked }
             val failed = report.failed.count { it in current.checked } + counts.failed
@@ -137,15 +154,19 @@ class SystemAppPickerViewModel(app: Application, savedState: SavedStateHandle) :
         }
     }
 
-    /** 稍后: ends a pending first-run prompt without touching any non-critical system app. */
+    /**
+     * 稍后 / BACK: ends a pending first-run prompt without touching any non-critical system app, and
+     * always leaves. The profile-side deferral is recorded when the space answers; when it does not
+     * (paused, locked, disconnected) the page is left anyway: nothing was changed, the main-side
+     * prompt marker is cleared so it is not asked again, and the Space page still offers the picker.
+     */
     fun later() {
         val current = _state.value
         val context: Context = getApplication()
         if (current.phase == SystemAppPickerPhase.Submitting) return
+        if (origin == SYSTEM_APP_PICKER_ORIGIN_SETUP) SystemAppPickerPrompt.clear(context)
         if (origin != SYSTEM_APP_PICKER_ORIGIN_SETUP || current.phase != SystemAppPickerPhase.Ready) {
-            // Nothing to record (opened from the Space screen, or the space is not reachable yet).
-            if (origin == SYSTEM_APP_PICKER_ORIGIN_SETUP) SystemAppPickerPrompt.clear(context)
-            _state.value = current.copy(phase = SystemAppPickerPhase.Done)
+            _state.value = SystemAppPickerReducer.left(current, recorded = false)
             return
         }
         _state.value = SystemAppPickerReducer.submitting(current)
@@ -153,13 +174,10 @@ class SystemAppPickerViewModel(app: Application, savedState: SavedStateHandle) :
             val result = withContext(Dispatchers.IO) {
                 SystemAppSelectionClient.apply(context, userId, emptyList(), SelectionFinish.Defer)
             }
-            if (result is ProfileBridgeResult.Value && result.value != null) {
-                DiagnosticLog.i(TAG, "picker_defer u=$userId")
-                SystemAppPickerPrompt.clear(context)
-                _state.value = SystemAppPickerReducer.committed(_state.value, success = true, error = null,
-                    confirmedStatus = SelectionStatus.Deferred)
-            } else _state.value = SystemAppPickerReducer.committed(_state.value, success = false, confirmedStatus = null,
-                error = profileBridgeFailureMessage(context, result, prismResolver(context)(R.string.lz_sysapp_picker_unavailable, emptyArray())))
+            val recorded = result is ShuttleOutcome.Value && result.value != null
+            DiagnosticLog.i(TAG, "picker_defer u=$userId recorded=$recorded" +
+                (result.failureOrNull()?.let { " reason=${it.reason.code}" } ?: ""))
+            _state.value = SystemAppPickerReducer.left(_state.value, recorded)
         }
     }
 
@@ -207,5 +225,12 @@ class SystemAppPickerViewModel(app: Application, savedState: SavedStateHandle) :
         private const val WAIT_MS = 20_000L
         private const val POLL_MS = 1_500L
         private const val TAG = "Prism.SysAppPicker"
+    }
+
+    /** The picker keeps the failure sentence on the page and hands the failure to the carrier. */
+    private fun pickerFailure(context: android.content.Context, result: ShuttleOutcome<*>): String {
+        val failure = result.failureOrNull() ?: Failure(FailureReason.Unexpected, "system_apps.apply_selection", "empty report")
+        FailureCenter.report(context, failure)
+        return presentFailure(failure, res = prismResolver(context)).body
     }
 }

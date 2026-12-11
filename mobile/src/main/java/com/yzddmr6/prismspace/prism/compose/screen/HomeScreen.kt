@@ -1,8 +1,10 @@
 package com.yzddmr6.prismspace.prism.compose.screen
 
+import com.yzddmr6.prismspace.prism.failure.failureSentence
+import com.yzddmr6.prismspace.prism.failure.FailureCenter
 import android.content.Intent
 import android.graphics.drawable.Drawable
-import android.net.Uri
+import com.yzddmr6.prismspace.prism.failure.openWebPage
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -56,7 +58,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
 import com.yzddmr6.prismspace.mobile.R
-import com.yzddmr6.prismspace.notification.NotificationPermissionPrompt
 import com.yzddmr6.prismspace.prism.compose.component.CrashReportDialog
 import com.yzddmr6.prismspace.prism.compose.component.GroupCard
 import com.yzddmr6.prismspace.prism.compose.component.PrismIcons
@@ -71,11 +72,10 @@ import com.yzddmr6.prismspace.prism.compose.theme.PrismRadius
 import com.yzddmr6.prismspace.prism.compose.theme.PrismSpacing
 import com.yzddmr6.prismspace.prism.compose.vm.ActionFeedback
 import com.yzddmr6.prismspace.prism.compose.vm.AppFeedbackBus
-import com.yzddmr6.prismspace.prism.compose.vm.HomePrimaryAction
+import com.yzddmr6.prismspace.prism.compose.space.SpaceAction
+import com.yzddmr6.prismspace.prism.compose.space.SpaceActionRunner
 import com.yzddmr6.prismspace.prism.compose.vm.HomeViewModel
 import com.yzddmr6.prismspace.prism.compose.vm.overviewLabelsLine
-import com.yzddmr6.prismspace.prism.service.FileBridgeService
-import com.yzddmr6.prismspace.setup.SetupFlow
 import com.yzddmr6.prismspace.util.Activities
 
 /** PrismSpace repository URL. */
@@ -92,6 +92,7 @@ private const val PRISM_GITHUB_URL = "https://github.com/Admin0x002/PrismSpace"
 fun HomeScreen(nav: NavHostController) {
     val vm: HomeViewModel = viewModel()
     val uiState by vm.uiState.collectAsState()
+    val runningAction by SpaceActionRunner.running.collectAsState()
     val pendingCrashReport by vm.pendingCrashReport.collectAsState()
     val context = LocalContext.current
     val activity = Activities.findActivityFrom(context)
@@ -115,13 +116,8 @@ fun HomeScreen(nav: NavHostController) {
                 ),
                 actions = {
                     // GitHub icon — normal web Intent (external browser, no embedded WebView)
-                    IconButton(onClick = {
-                        runCatching {
-                            context.startActivity(
-                                Intent(Intent.ACTION_VIEW, Uri.parse(PRISM_GITHUB_URL))
-                            )
-                        }
-                    }) {
+                    // No browser = the failure presenter says so (never a silent tap).
+                    IconButton(onClick = { openWebPage(context, PRISM_GITHUB_URL) }) {
                         Icon(
                             painter = painterResource(R.drawable.ic_github),
                             contentDescription = "GitHub",
@@ -163,31 +159,29 @@ fun HomeScreen(nav: NavHostController) {
                         // The card's ONLY primary action; its label mirrors the real state
                         // (创建/恢复/修复/查看), never a generic "fix".
                         Button(
-                            onClick   = {
-                                when (state.primaryAction) {
-                                    HomePrimaryAction.StartSetup -> SetupFlow.open(context)
-                                    HomePrimaryAction.OpenSettings, HomePrimaryAction.ActivateSpace -> {
-                                        activity?.let(NotificationPermissionPrompt::requestOnce)
-                                        vm.repair { route -> nav.navigateToTab(route) }
-                                    }
-                                    HomePrimaryAction.OpenSpace -> nav.navigateToTab(PrismRoutes.SPACE)
-                                }
-                            },
+                            // The shared primary action, executed here (not a detour via Settings);
+                            // while one runs anywhere, the button shows progress and cannot repeat it.
+                            // Only the action: no permission request rides on it (foreground-conduct spec).
+                            onClick   = { vm.runPrimaryAction(activity ?: context) },
+                            enabled   = runningAction == null && state.primaryAction != SpaceAction.None,
                             modifier  = Modifier.fillMaxWidth(),
                         ) {
                             Icon(
                                 // 图标按真实动作区分：创建空间=加号，查看应用=网格，
                                 // 修复/解锁等设置类动作=扳手（不再是所有动作都用扳手）。
                                 imageVector = when (state.primaryAction) {
-                                    HomePrimaryAction.StartSetup -> PrismIcons.Add
-                                    HomePrimaryAction.OpenSpace -> PrismIcons.Grid
-                                    HomePrimaryAction.OpenSettings -> PrismIcons.Wrench
-                                    HomePrimaryAction.ActivateSpace -> PrismIcons.Play
+                                    SpaceAction.Create -> PrismIcons.Add
+                                    SpaceAction.Resume -> PrismIcons.Play
+                                    SpaceAction.DeleteAndRecreate -> PrismIcons.Trash
+                                    SpaceAction.SlotHeldByOther -> PrismIcons.Info
+                                    SpaceAction.Retry -> PrismIcons.Refresh
+                                    SpaceAction.ContinueSetup, SpaceAction.Unlock, SpaceAction.Reconnect, SpaceAction.None -> PrismIcons.Wrench
                                 },
                                 contentDescription = null,
                                 modifier = Modifier.padding(end = PrismSpacing.Sm),
                             )
-                            Text(state.primaryLabel.ifBlank { stringResource(R.string.lz_home_repair_fallback) })
+                            Text(if (runningAction != null) stringResource(R.string.lz_set_action_running)
+                                else state.primaryLabel.ifBlank { stringResource(R.string.lz_home_repair_fallback) })
                         }
                     },
                 )
@@ -198,23 +192,16 @@ fun HomeScreen(nav: NavHostController) {
                 PendingInstallCard(
                     labels = state.pendingInstallLabels,
                     gateEnabled = state.installEntryEnabled,
-                    guidance = state.installEntryGuidance,
+                    guidance = failureSentence(context, state.installEntryFailure),
                     onGoInstall = {
-                        if (activity != null) {
-                            val result = FileBridgeService().openProfileInstallEntry(activity)
-                            if (!result.success) {
-                                AppFeedbackBus.emit(ActionFeedback(result.message, isError = true))
-                            }
-                        }
+                        if (activity != null) vm.openInstallEntry(activity)
                     },
-                    onBlocked = { guidance ->
-                        guidance?.let { AppFeedbackBus.emit(ActionFeedback(it, isError = true)) }
-                    },
+                    onBlocked = { state.installEntryFailure?.let { FailureCenter.report(context, it) } },
                 )
             }
 
             // ── 主任务：添加分身直达空间页主空间分段；发送文件直达文件页 ────────────
-            if (state?.primaryAction != HomePrimaryAction.StartSetup) {
+            if (state?.primaryAction != SpaceAction.Create) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(PrismSpacing.Md),
@@ -259,10 +246,13 @@ fun HomeScreen(nav: NavHostController) {
                                 state.overviewClonePkgs.forEach { pkg -> HomeCloneIcon(pkg) }
                             }
                             Column(Modifier.weight(1f)) {
-                                Text(stringResource(R.string.lz_home_overview_clones, state.cloneCount),
-                                    style = MaterialTheme.typography.titleSmall)
-                                if (state.overviewCloneLabels.isNotEmpty()) Text(
-                                    overviewLabelsLine(state.overviewCloneLabels, state.cloneCount),
+                                // No number while the count is unknown (state not confirmed, list incomplete).
+                                state.cloneCount?.let { count ->
+                                    Text(stringResource(R.string.lz_home_overview_clones, count),
+                                        style = MaterialTheme.typography.titleSmall)
+                                }
+                                if (state.cloneCount != null && state.overviewCloneLabels.isNotEmpty()) Text(
+                                    overviewLabelsLine(state.overviewCloneLabels, state.cloneCount, stringResource(R.string.lz_home_overview_separator)),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -304,8 +294,6 @@ fun HomeScreen(nav: NavHostController) {
         }
     }
 
-    // ── 自动检查更新：发现新版本时弹窗（「稍后」后同版本不再提示） ──────────────
-
     // ── 上次运行异常退出：询问是否发送诊断日志（确认/拒绝都只提示一次） ──────────
     if (pendingCrashReport) {
         CrashReportDialog(
@@ -322,7 +310,7 @@ private fun PendingInstallCard(
     gateEnabled: Boolean,
     guidance: String?,
     onGoInstall: () -> Unit,
-    onBlocked: (String?) -> Unit,
+    onBlocked: () -> Unit,
 ) {
     val extra = LocalPrismExtraColors.current
     Card(
@@ -348,7 +336,7 @@ private fun PendingInstallCard(
                     modifier = Modifier.padding(top = PrismSpacing.Xs),
                 )
                 Button(
-                    onClick = { if (gateEnabled) onGoInstall() else onBlocked(guidance) },
+                    onClick = { if (gateEnabled) onGoInstall() else onBlocked() },
                     modifier = Modifier
                         .heightIn(min = PrismMinTouchTarget)
                         .padding(top = PrismSpacing.Sm),

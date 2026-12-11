@@ -54,11 +54,11 @@ data class SystemAppApplyReportDto(
 data class BlockableAppEntry(
     val pkg: String,
     val label: String,
-    /** Hidden inside the space right now (absent from its app list). */
-    val hidden: Boolean,
-    /** Suspended inside the space right now (no component can start). */
-    val suspended: Boolean,
-    /** Member of the fork's default blocklist. */
+    /** Hidden inside the space right now; null when the platform state could not be read. */
+    val hidden: Boolean?,
+    /** Suspended inside the space right now; null when the platform state could not be read. */
+    val suspended: Boolean?,
+    /** Member of the fork's default blocklist (computed membership, not a system read). */
     val inBlocklist: Boolean,
 ) : Parcelable
 

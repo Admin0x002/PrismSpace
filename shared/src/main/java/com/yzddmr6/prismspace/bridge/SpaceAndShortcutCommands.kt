@@ -6,18 +6,12 @@ import android.os.Parcelable
 import com.yzddmr6.prismspace.util.CloneProfilePresence
 import kotlinx.parcelize.Parcelize
 
+/** The dual space's own answers; null = that fact could not be read there (never "no"). */
 @Parcelize
 data class ProfileProvisioningFactsDto(
-    val profileOwner: Boolean,
-    val provisionComplete: Boolean,
-) : Parcelable
-
-enum class LaunchOutcomeKind { Ok, AppMissing, Denied, Unknown }
-
-@Parcelize
-data class LaunchOutcomeDto(
-    val kind: LaunchOutcomeKind,
-    val reason: String? = null,
+    val profileOwner: Boolean?,
+    /** [com.yzddmr6.prismspace.provisioning.ProvisionProgress.provisioningComplete]. */
+    val provisionComplete: Boolean?,
 ) : Parcelable
 
 @Parcelize
@@ -95,13 +89,6 @@ data object QueryVendorCloneProfilePresence : ParentCommand<CloneProfilePresence
 }
 
 @Parcelize
-data class SaveProfileName(val profileUserId: Int, val name: String) : ParentCommand<Boolean> {
-    override val id get() = "space.save_profile_name"
-    override fun encodeResult(result: Boolean, out: Bundle) = out.putBoolean(RESULT, result)
-    override fun decodeResult(src: Bundle) = src.getBoolean(RESULT)
-}
-
-@Parcelize
 data object EstablishBackwardGrant : ProfileCommand<Unit> {
     override val id get() = "space.establish_backward_grant"
     override fun encodeResult(result: Unit, out: Bundle) = Unit
@@ -121,45 +108,8 @@ data class SetAppOpMode(
 }
 
 @Parcelize
-data class NotifyPackageRestarted(
-    val packageName: String,
-    val uid: Int,
-    val uptimeMillis: Long,
-) : ParentCommand<Boolean> {
-    override val id get() = "installer.notify_package_restarted"
-    override fun encodeResult(result: Boolean, out: Bundle) = out.putBoolean(RESULT, result)
-    override fun decodeResult(src: Bundle) = src.getBoolean(RESULT)
-}
-
-@Parcelize
 data class StartProfileDeactivation(val profileUserId: Int) : ParentCommand<Unit> {
     override val id get() = "watcher.start_profile_deactivation"
-    override fun encodeResult(result: Unit, out: Bundle) = Unit
-    override fun decodeResult(src: Bundle) = Unit
-}
-
-@Parcelize
-data class UnfreezeAndLaunchApp(val packageName: String) : ProfileCommand<LaunchOutcomeDto> {
-    override val id get() = "app.unfreeze_and_launch"
-    override fun encodeResult(result: LaunchOutcomeDto, out: Bundle) = out.putParcelable(RESULT, result)
-    override fun decodeResult(src: Bundle): LaunchOutcomeDto = src.requireParcelableBridgeResult()
-}
-
-@Parcelize
-data class PrepareProfileShortcutLaunch(
-    val packageName: String,
-    val action: String?,
-    val dataUri: String?,
-    val categories: List<String>,
-) : ProfileCommand<Boolean> {
-    override val id get() = "shortcut.prepare_profile_launch"
-    override fun encodeResult(result: Boolean, out: Bundle) = out.putBoolean(RESULT, result)
-    override fun decodeResult(src: Bundle) = src.getBoolean(RESULT)
-}
-
-@Parcelize
-data object CancelProfileShortcutLaunch : ProfileCommand<Unit> {
-    override val id get() = "shortcut.cancel_profile_launch"
     override fun encodeResult(result: Unit, out: Bundle) = Unit
     override fun decodeResult(src: Bundle) = Unit
 }
@@ -197,14 +147,9 @@ internal val SPACE_AND_SHORTCUT_COMMAND_SAMPLES: List<BridgeCommand<*>> = listOf
     WipeProfile,
     QueryParentIsProfileOwner,
     QueryVendorCloneProfilePresence,
-    SaveProfileName(10, "Space"),
     EstablishBackwardGrant,
     SetAppOpMode("pkg", 1, 2, 10001),
-    NotifyPackageRestarted("pkg", 10001, 1L),
     StartProfileDeactivation(10),
-    UnfreezeAndLaunchApp("pkg"),
-    PrepareProfileShortcutLaunch("pkg", "android.intent.action.VIEW", "https://example.test/path", listOf("cat")),
-    CancelProfileShortcutLaunch,
     OpenAppDetailsInProfile("pkg"),
     RequestAppUninstall("pkg"),
 )

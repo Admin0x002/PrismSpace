@@ -7,36 +7,58 @@ import android.content.pm.LauncherApps
 import android.content.pm.PackageManager.MATCH_UNINSTALLED_PACKAGES
 import android.os.Build
 import android.os.SystemClock
-import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.yzddmr6.prismspace.analytics.DiagnosticLog
+import com.yzddmr6.prismspace.clone.CloneProgress
+import com.yzddmr6.prismspace.clone.CloneResult
+import com.yzddmr6.prismspace.clone.CloneSheetState
+import com.yzddmr6.prismspace.clone.CloneSource
+import com.yzddmr6.prismspace.clone.ResolveOnce
+import com.yzddmr6.prismspace.clone.cloneExecutor
+import com.yzddmr6.prismspace.clone.cloneFallbackNote
+import com.yzddmr6.prismspace.clone.cloneMethod
+import com.yzddmr6.prismspace.clone.retryable
 import com.yzddmr6.prismspace.mobile.R
 import com.yzddmr6.prismspace.controller.CloneSuspendRecovery
-import com.yzddmr6.prismspace.controller.PrismAppClones
 import com.yzddmr6.prismspace.controller.PrismAppControl
 import com.yzddmr6.prismspace.controller.ClonePreparationStore
 import com.yzddmr6.prismspace.controller.SystemAppSelectionClient
-import com.yzddmr6.prismspace.prism.service.ProfileBridgeResult
-import com.yzddmr6.prismspace.prism.service.profileBridgeFailureMessage
+import com.yzddmr6.prismspace.shuttle.ShuttleOutcome
+import com.yzddmr6.prismspace.engine.PrismManager
+import com.yzddmr6.prismspace.failure.Failure
+import com.yzddmr6.prismspace.failure.FailureReason
+import com.yzddmr6.prismspace.failure.failureDetail
+import com.yzddmr6.prismspace.failure.RouteResult
+import com.yzddmr6.prismspace.prism.launch.AppOpening
+import com.yzddmr6.prismspace.prism.launch.OpenResult
+import com.yzddmr6.prismspace.prism.failure.FailureCenter
+import com.yzddmr6.prismspace.prism.failure.FailureRetry
 import com.yzddmr6.prismspace.data.PrismAppListProvider
-import com.yzddmr6.prismspace.engine.LaunchResult
+import com.yzddmr6.prismspace.prism.compose.space.ChannelSource
 import com.yzddmr6.prismspace.prism.compose.space.PrismSpace
 import com.yzddmr6.prismspace.prism.compose.space.PrismSpaceKind
+import com.yzddmr6.prismspace.prism.compose.space.PrivilegedExecutorProvider
+import com.yzddmr6.prismspace.prism.compose.space.PrivilegedResolution
 import com.yzddmr6.prismspace.prism.compose.space.isUserClone
-import com.yzddmr6.prismspace.prism.compose.space.resolveSpaceSelection
+import com.yzddmr6.prismspace.prism.compose.space.DUAL_SPACE_ID
+import com.yzddmr6.prismspace.prism.compose.space.MAIN_SPACE_ID
+import com.yzddmr6.prismspace.prism.compose.space.resolveSpaceSegment
 import com.yzddmr6.prismspace.prism.compose.space.SpaceRepository
+import com.yzddmr6.prismspace.prism.compose.space.SpaceUnavailable
+import com.yzddmr6.prismspace.prism.compose.space.currentSpaceUnavailable
 import com.yzddmr6.prismspace.prism.compose.space.SpaceRepositoryProvider
 import com.yzddmr6.prismspace.prism.compose.space.SpaceSnapshot
 import com.yzddmr6.prismspace.prism.compose.space.SpaceStateRepository
 import com.yzddmr6.prismspace.prism.compose.space.SpaceUsability
 import com.yzddmr6.prismspace.prism.service.ProfileUninstallLauncher
+import com.yzddmr6.prismspace.shortcut.PrismAppShortcut
+import com.yzddmr6.prismspace.util.RomVariants
 import com.yzddmr6.prismspace.util.Users
 import com.yzddmr6.prismspace.util.Users.Companion.toId
 import com.yzddmr6.prismspace.data.PrismAppInfo
 import com.yzddmr6.prismspace.data.helper.installed
-import com.yzddmr6.prismspace.prism.ui.PrismAppsViewModel
 import com.yzddmr6.prismspace.util.LauncherAppsCompat
 import com.yzddmr6.prismspace.util.UserHandles
 import java.text.Collator
@@ -47,6 +69,7 @@ import com.yzddmr6.prismspace.prism.service.SpaceIconLoader
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -154,7 +177,7 @@ fun systemMembershipAction(row: SpaceRow): SystemMembershipAction = when {
 
 /** Dual rows: [SpaceAppInput.launchability] when collected, else derived from the legacy flags. */
 internal fun dualLaunchability(app: SpaceAppInput): AppLaunchability = app.launchability
-    ?: resolveLaunchability(if (app.launchable) true else null, app.frozen, app.suspended)
+    ?: resolveLaunchability(if (app.launchable) true else if (app.frozen || app.suspended) null else false, app.frozen, app.suspended)
 
 internal fun mapRows(inputs: List<SpaceAppInput>, res: StringResolver): List<SpaceRow> = inputs.map { app ->
     val launchability = if (app.segment == SpaceSegment.Dual) dualLaunchability(app)
@@ -336,23 +359,22 @@ data class SpaceUiState(
     val refreshing: Boolean = false,
     val calculating: Boolean = false,
     val refreshError: String? = null,
-    val selectedDualSpaceId: String? = null,
     val spaces: List<PrismSpace> = emptyList(),
-    val feedbackMessage: String? = null,
-    val feedbackIsError: Boolean = false,
     val dualUsability: SpaceUsability = SpaceUsability.Unknown,
+    /** Why the dual space cannot be used and its primary action, for the dual segment's empty / cached states. */
+    val dualUnavailable: SpaceUnavailable? = null,
     val mainCopyLostPackage: String? = null,
     // Dead-end escape offer: set when a restore left the clone suspended by a foreign suspender.
     val suspendRecovery: SuspendRecoveryPrompt? = null,
 ) {
-    val activeSpaceId: String get() = if (segment == SpaceSegment.Main) "main" else selectedDualSpaceId ?: "dual"
+    val activeSpaceId: String get() = if (segment == SpaceSegment.Main) MAIN_SPACE_ID else DUAL_SPACE_ID
     val browse: SpaceBrowseOptions get() = browsing[activeSpaceId] ?: SpaceBrowseOptions()
     val sortOrder: SortOrder get() = browse.sort
     val cloneFilter: CloneFilter get() = browse.filter
     val query: String get() = browse.query
     val systemQuery: String get() = browse.systemQuery
-    val showSystem: Boolean get() = browsing["main"]?.showSystem ?: false
-    val showSystemDual: Boolean get() = browsing[selectedDualSpaceId]?.showSystem ?: false
+    val showSystem: Boolean get() = browsing[MAIN_SPACE_ID]?.showSystem ?: false
+    val showSystemDual: Boolean get() = browsing[DUAL_SPACE_ID]?.showSystem ?: false
     val current: SpaceSegmentState get() = if (segment == SpaceSegment.Dual) dual else main
     val dualCount: Int get() = (dual as? SpaceSegmentState.Content)?.rows?.size ?: 0
     val mainCount: Int get() = (main as? SpaceSegmentState.Content)?.rows?.size ?: 0
@@ -364,7 +386,7 @@ data class SpaceUiState(
 // Batch action types per segment — pure, unit-testable
 // ---------------------------------------------------------------------------
 
-enum class BatchAction { Freeze, Uninstall, CopyToDual }
+enum class BatchAction { Freeze, Unfreeze, Uninstall, CopyToDual }
 
 /** Offered when a restore could not lift a foreign suspension: pkg + suspender (null = unknown). */
 data class SuspendRecoveryPrompt(val pkg: String, val suspender: String?)
@@ -372,7 +394,7 @@ data class SuspendRecoveryPrompt(val pkg: String, val suspender: String?)
 /** Which batch actions are available for a given segment. */
 internal fun batchActionsFor(segment: SpaceSegment): List<BatchAction> = when (segment) {
     SpaceSegment.Main -> listOf(BatchAction.CopyToDual)
-    SpaceSegment.Dual -> listOf(BatchAction.Freeze, BatchAction.Uninstall)
+    SpaceSegment.Dual -> listOf(BatchAction.Freeze, BatchAction.Unfreeze, BatchAction.Uninstall)
 }
 
 // ---------------------------------------------------------------------------
@@ -384,7 +406,6 @@ class SpaceViewModel(app: Application, private val savedState: SavedStateHandle)
 
     private val _uiState = MutableStateFlow(SpaceUiState(
         browsing = savedState.get<HashMap<String, SpaceBrowseOptions>>("space_browsing")?.toMap().orEmpty(),
-        selectedDualSpaceId = savedState["selected_dual"],
         segment = savedState.get<String>("space_segment")?.let { runCatching { SpaceSegment.valueOf(it) }.getOrNull() } ?: SpaceSegment.Dual,
     ))
     val uiState: StateFlow<SpaceUiState> = _uiState
@@ -400,7 +421,7 @@ class SpaceViewModel(app: Application, private val savedState: SavedStateHandle)
             getApplication(), request.packageName, request.targetUserId, canLaunch = { uninstallHostResumed },
         )) {
             ProfileUninstallLauncher.Result.Launched -> UninstallLaunchReply.Launched
-            is ProfileUninstallLauncher.Result.Failed -> UninstallLaunchReply.Failed(result.message, result.reason)
+            is ProfileUninstallLauncher.Result.Failed -> UninstallLaunchReply.Failed(result.failure)
         }
     }
 
@@ -452,28 +473,40 @@ class SpaceViewModel(app: Application, private val savedState: SavedStateHandle)
         savedState["space_segment"] = segment.name
     }
 
-    fun selectSpace(dualSpaceId: String) {
-        val current = _uiState.value
-        if (current.batchProgress != null || (current.segment == SpaceSegment.Dual && current.selectedDualSpaceId == dualSpaceId)) return
-        val space = current.spaces.firstOrNull { it.id == dualSpaceId && it.kind == PrismSpaceKind.Dual } ?: return
-        val targetChanged = current.selectedDualSpaceId != dualSpaceId
-        publishViews(current.copy(segment = SpaceSegment.Dual, selectedDualSpaceId = dualSpaceId))
-        savedState["space_segment"] = SpaceSegment.Dual.name
-        savedState["selected_dual"] = dualSpaceId
-        if (space.id !in snapshots) reloads.request(SpaceReloadRequest(setOf(space.userId)))
-        if (targetChanged) projectViews()
-    }
-
     private fun setFeedback(message: String, isError: Boolean) {
-        _uiState.value = _uiState.value.copy(feedbackMessage = message, feedbackIsError = isError)
         AppFeedbackBus.emit(ActionFeedback(message, isError))
     }
 
-    fun clearFeedback() {
-        _uiState.value = _uiState.value.copy(feedbackMessage = null, feedbackIsError = false)
+    /** A failure card's retry that runs on this view model, and leaves the card when it is cleared. */
+    private fun ownedRetry(run: () -> Unit) = FailureRetry(viewModelScope.coroutineContext.job, run)
+
+    /** The one way this screen reports a failure: through the failure presenter and its carrier. */
+    fun reportFailure(failure: Failure, subject: String? = null) {
+        FailureCenter.report(getApplication(), failure, subject)
     }
 
-    fun reportTransientError(message: String) { setFeedback(message, isError = true) }
+    /**
+     * Pins a launcher shortcut for a dual-space clone. Said in order of what is known: the request was
+     * sent; then either the launcher confirmed it, or (on a ROM that silently refuses without its own
+     * permission) the permission to allow. A refusal is presented by [PrismAppShortcut.pin].
+     */
+    fun pinShortcut(context: Context, pkg: String, label: String) {
+        val app = appFor(pkg, SpaceSegment.Dual) ?: return
+        val res = prismResolver(context)
+        viewModelScope.launch {
+            val outcome = PrismAppShortcut.pin(context, app, onSent = {
+                AppFeedbackBus.emit(ActionFeedback(res(R.string.lz_app_shortcut_requested, arrayOf(label)), isError = false))
+            }, onLateConfirmed = {
+                // A confirmation after the wait still turns "not confirmed" into "added".
+                AppFeedbackBus.emit(ActionFeedback(res(R.string.lz_app_shortcut_added, arrayOf(label)), isError = false))
+            })
+            if (outcome == PrismAppShortcut.PinOutcome.Confirmed)
+                AppFeedbackBus.emit(ActionFeedback(res(R.string.lz_app_shortcut_added, arrayOf(label)), isError = false))
+            PrismAppShortcut.pinFollowUp(outcome, RomVariants.isMiui())?.let { reason ->
+                FailureCenter.report(context, Failure(reason, "shortcut.request_pin", "pkg=$pkg outcome=${outcome.name}"), subject = label)
+            }
+        }
+    }
 
     fun clearMainCopyLostWarning() {
         _uiState.value = _uiState.value.copy(mainCopyLostPackage = null)
@@ -495,10 +528,14 @@ class SpaceViewModel(app: Application, private val savedState: SavedStateHandle)
             if (stateRepo.state.value is SpaceSnapshot.Loading) return
             if (stateRepo.state.value is SpaceSnapshot.Failed) throw IllegalStateException("space_facts_unavailable")
             val previous = snapshots
+            val previousSpaces = _uiState.value.spaces
             val (spaces, updated) = withContext(Dispatchers.IO) {
                 val spaces = spaceRepo.spaces()
-                val updated = previous.filterKeys { id -> spaces.any { it.id == id } }.toMutableMap()
-                spaces.filter { request.users == null || it.userId in request.users || it.id !in previous }.forEach { space ->
+                // Segment ids are fixed, so a snapshot survives only while its segment is still the same user.
+                val updated = previous.filterKeys { id ->
+                    spaces.any { space -> space.id == id && previousSpaces.any { it.id == id && it.userId == space.userId } }
+                }.toMutableMap()
+                spaces.filter { request.users == null || it.userId in request.users || it.id !in updated }.forEach { space ->
                     if (space.kind == PrismSpaceKind.Main || spaceRepo.usabilityOf(space) == SpaceUsability.Usable) {
                         DiagnosticLog.d(TAG, "load app snapshot space=${space.id}")
                         val apps = loadApps(space, request.reason)
@@ -513,12 +550,11 @@ class SpaceViewModel(app: Application, private val savedState: SavedStateHandle)
                 spaces to updated.toMap()
             }
             snapshots = updated
-            views = views.filterKeys { id -> spaces.any { it.id == id } }
+            views = views.filterKeys { id -> id in updated }
             val current = _uiState.value
-            val selection = resolveSpaceSelection(current.segment, current.selectedDualSpaceId, spaces)
-            savedState["space_segment"] = selection.segment.name
-            savedState["selected_dual"] = selection.selectedDualSpaceId
-            publishViews(current.copy(spaces = spaces, segment = selection.segment, selectedDualSpaceId = selection.selectedDualSpaceId))
+            val segment = resolveSpaceSegment(current.segment, spaces)
+            savedState["space_segment"] = segment.name
+            publishViews(current.copy(spaces = spaces, segment = segment))
             projectViews()
         } finally {
             _uiState.value = _uiState.value.copy(refreshing = false)
@@ -537,7 +573,7 @@ class SpaceViewModel(app: Application, private val savedState: SavedStateHandle)
         val version = ++projectionVersion
         val source = snapshots
         val browsing = _uiState.value.browsing
-        val target = _uiState.value.selectedDualSpaceId
+        val target = _uiState.value.spaces.firstOrNull { it.kind == PrismSpaceKind.Dual }?.id
         val previous = projections
         _uiState.value = _uiState.value.copy(calculating = true)
         projectionJob = viewModelScope.launch {
@@ -588,14 +624,14 @@ class SpaceViewModel(app: Application, private val savedState: SavedStateHandle)
 
     private fun publishViews(state: SpaceUiState) {
         val fallback = if (state.refreshError == null) SpaceSegmentState.Loading else SpaceSegmentState.Unavailable
-        val selected = state.selectedDualSpaceId
-        val usability = state.spaces.firstOrNull { it.id == selected }
+        val usability = state.spaces.firstOrNull { it.kind == PrismSpaceKind.Dual }
             ?.let { spaceRepo.usabilityOf(it) } ?: SpaceUsability.NotProvisioned
         _uiState.value = state.copy(
-            main = views["main"]?.normal ?: fallback,
-            dual = views[selected]?.normal ?: if (usability == SpaceUsability.Usable) fallback else SpaceSegmentState.Unavailable,
-            systemApps = views[selected]?.system ?: fallback,
+            main = views[MAIN_SPACE_ID]?.normal ?: fallback,
+            dual = views[DUAL_SPACE_ID]?.normal ?: if (usability == SpaceUsability.Usable) fallback else SpaceSegmentState.Unavailable,
+            systemApps = views[DUAL_SPACE_ID]?.system ?: fallback,
             dualUsability = if (stateRepo.state.value is SpaceSnapshot.Loaded) usability else SpaceUsability.Unknown,
+            dualUnavailable = if (usability == SpaceUsability.Usable) null else currentSpaceUnavailable(getApplication()),
         )
     }
 
@@ -603,7 +639,7 @@ class SpaceViewModel(app: Application, private val savedState: SavedStateHandle)
         if (isEmpty()) SpaceSegmentState.Empty else SpaceSegmentState.Content(this)
 
     fun appFor(pkg: String, segment: SpaceSegment): PrismAppInfo? =
-        snapshots[if (segment == SpaceSegment.Main) "main" else _uiState.value.selectedDualSpaceId]?.apps?.get(pkg)
+        snapshots[if (segment == SpaceSegment.Main) MAIN_SPACE_ID else DUAL_SPACE_ID]?.apps?.get(pkg)
 
     // -----------------------------------------------------------------------
     // Multi-select
@@ -623,7 +659,9 @@ class SpaceViewModel(app: Application, private val savedState: SavedStateHandle)
      *  current domain snapshot. */
     fun enterMultiSelect(domain: List<SpaceRow>) {
         if (_uiState.value.calculating || _uiState.value.batchProgress != null) return
-        val state = MultiSelect.enterEmpty(domain) ?: return
+        // Nothing batchable (only system apps are listed): the tap says why instead of doing nothing.
+        val state = MultiSelect.enterEmpty(domain) ?: return AppFeedbackBus.emit(ActionFeedback(
+            PrismLocale.wrap(getApplication()).getString(R.string.lz_space_batch_nothing), isError = false))
         _uiState.value = _uiState.value.copy(selectedPkgs = state.selected, multiSelectDomain = state.domain)
     }
 
@@ -651,6 +689,15 @@ class SpaceViewModel(app: Application, private val savedState: SavedStateHandle)
         _uiState.value = _uiState.value.copy(selectedPkgs = next.selected)
     }
 
+    /** 取消全选: clears the selection and stays in batch management (leaving it is [exitMultiSelect]). */
+    fun clearSelection() {
+        if (_uiState.value.batchProgress != null) return
+        val current = _uiState.value
+        val domain = current.multiSelectDomain ?: return
+        val selected = current.selectedPkgs ?: return
+        _uiState.value = current.copy(selectedPkgs = MultiSelect.clear(MultiSelectState(domain, selected)).selected)
+    }
+
     /** Exit multi-select mode and clear selection. */
     fun exitMultiSelect() {
         if (_uiState.value.batchProgress != null) return
@@ -661,11 +708,7 @@ class SpaceViewModel(app: Application, private val savedState: SavedStateHandle)
     // Batch execution — loops single-item APIs sequentially off main thread
     // -----------------------------------------------------------------------
 
-    fun executeBatch(
-        action: BatchAction,
-        activity: FragmentActivity,
-        prismAppsVm: PrismAppsViewModel,
-    ) {
+    fun executeBatch(action: BatchAction) {
         if (_uiState.value.batchProgress != null) return
         val pkgs = _uiState.value.selectedPkgs?.takeIf { it.isNotEmpty() }?.toList() ?: return
         val segment = _uiState.value.segment
@@ -674,69 +717,56 @@ class SpaceViewModel(app: Application, private val savedState: SavedStateHandle)
             startUninstallQueue(pkgs, segment)
             return
         }
-        val res: StringResolver = prismResolver(getApplication())
+        if (action == BatchAction.CopyToDual) {
+            cloneBatch(pkgs.map { pkg -> appFor(pkg, SpaceSegment.Main)?.cloneSource() ?: CloneSource(pkg, pkg, systemApp = false) })
+            return
+        }
+        val context: Context = getApplication()
+        val res: StringResolver = prismResolver(context)
+        val frozen = action == BatchAction.Freeze
+        // The batch owns the entry from the tap on: the guard above holds before the first suspension,
+        // so a second tap during the usability check cannot start the batch again.
+        _uiState.value = _uiState.value.copy(batchProgress = res(R.string.lz_vm_batch_progress, arrayOf(0, total)))
         viewModelScope.launch {
-            withContext(Dispatchers.Main) {
-                _uiState.value = _uiState.value.copy(batchProgress = res(R.string.lz_vm_batch_progress, arrayOf(0, total)))
+            // Gated like batch uninstall: an unusable space gets its reason and no request at all
+            // (the selection stays, so the user can retry once the space is usable).
+            val gate = try {
+                spaceActionGate(selectedDualUsability(), "app.set_frozen").failure
+            } catch (error: Throwable) {
+                _uiState.value = _uiState.value.copy(batchProgress = null)
+                throw error
             }
-            var succeeded = 0
-            val failures = mutableListOf<String>()
+            if (gate != null) {
+                _uiState.value = _uiState.value.copy(batchProgress = null)
+                return@launch reportFailure(gate)
+            }
+            val results = mutableListOf<Pair<String, Failure?>>()
             try {
-                when (action) {
-                    BatchAction.Freeze -> {
-                        withContext(Dispatchers.IO) {
-                            pkgs.forEachIndexed { i, pkg ->
-                                runCatching {
-                                    val app = appFor(pkg, segment)
-                                    if (app != null && !app.isSystem) {
-                                        if (PrismAppControl.freeze(app)) succeeded++
-                                        else failures.add(pkg)
-                                    } else {
-                                        failures.add(pkg)
-                                    }
-                                }.onFailure { failures.add(pkg) }
-                                withContext(Dispatchers.Main) {
-                                    _uiState.value = _uiState.value.copy(
-                                        batchProgress = res(R.string.lz_vm_batch_progress, arrayOf(i + 1, total))
-                                    )
-                                }
-                            }
+                withContext(Dispatchers.IO) {
+                    pkgs.forEachIndexed { i, pkg ->
+                        val app = appFor(pkg, segment)
+                        val failure = when {
+                            app == null -> Failure(FailureReason.AppMissing, "app.set_frozen", "pkg=$pkg not in snapshot")
+                            // System packages are single-action only (the critical-package warning).
+                            app.isSystem -> Failure(FailureReason.PolicyRestricted, "app.set_frozen", "pkg=$pkg system")
+                            else -> runCatching { PrismAppControl.changeFrozen(app, frozen) }
+                                .getOrElse { Failure(FailureReason.Unexpected, "app.set_frozen", "pkg=$pkg ${it.failureDetail()}") }
                         }
-                        AppFeedbackBus.emit(batchActionFeedback(action, succeeded, failures.size, res))
-                    }
-                    BatchAction.Uninstall -> error("Uninstall is handled by the profile-routed uninstall queue")
-                    BatchAction.CopyToDual -> {
-                        // Real per-package results: staging (normal mode) counts as prepared, never
-                        // cloned; only a verified enhanced-route install counts as installed. The
-                        // batch is confirmed once up front; no fixed-delay success guessing.
-                        // Quiet-mode activation is asked at most once per run (driver-owned budget):
-                        // a refused/timed-out prompt fails the remaining packages without each of
-                        // them showing the system dialog.
-                        val counts = runBatchClone(
-                            pkgs,
-                            BatchClonePort { pkg ->
-                                val app = appFor(pkg, SpaceSegment.Main) ?: return@BatchClonePort BatchCloneResult.Failed()
-                                PrismAppClones(activity, prismAppsVm, app).requestForBatch()
-                            },
-                            activate = {
-                                val context: Context = getApplication()
-                                val profile = Users.profile
-                                if (profile != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                                    runCatching { Users.requestQuietModeDisabled(context, profile) }
-                                        .onFailure {
-                                            DiagnosticLog.e(TAG, "batch clone activation failed user=${profile.toId()}", it)
-                                        }
-                                        .getOrDefault(false)
-                                } else false
-                            },
-                        ) { done, totalCount ->
+                        results += (app?.label?.toString() ?: pkg) to failure
+                        app?.let { PrismAppListProvider.getInstance(context).refreshPackage(it.packageName, it.user, false) }
+                        withContext(Dispatchers.Main) {
                             _uiState.value = _uiState.value.copy(
-                                batchProgress = res(R.string.lz_vm_batch_progress, arrayOf(done, totalCount)),
+                                batchProgress = res(R.string.lz_vm_batch_progress, arrayOf(i + 1, total))
                             )
                         }
-                        AppFeedbackBus.emit(batchCloneFeedback(counts, res))
                     }
                 }
+                val counts = batchFreezeCounts(results.map { it.second })
+                AppFeedbackBus.emit(batchFreezeFeedback(frozen, counts, res))
+                // Every other reason is presented once, naming its apps; policy refusals are explained in the summary.
+                results.filter { it.second != null && it.second!!.reason != FailureReason.PolicyRestricted }
+                    .groupBy { it.second!!.reason }
+                    .forEach { (_, failed) -> reportFailure(failed.first().second!!, failed.joinToString(", ") { it.first }) }
             } finally {
                 withContext(Dispatchers.Main) {
                     _uiState.value = _uiState.value.copy(selectedPkgs = null, multiSelectDomain = null, batchProgress = null)
@@ -747,78 +777,198 @@ class SpaceViewModel(app: Application, private val savedState: SavedStateHandle)
     }
 
     // -----------------------------------------------------------------------
+    // Add clone: one executor, called once for a single add and once per app in a batch
+    // -----------------------------------------------------------------------
+
+    private val _cloneSheet = MutableStateFlow<CloneSheetState?>(null)
+    /** The add sheet; null = closed. A failed add closes it and goes to the failure carrier. */
+    val cloneSheet: StateFlow<CloneSheetState?> = _cloneSheet
+    private var cloneJob: Job? = null
+
+    private fun PrismAppInfo.cloneSource() = CloneSource(packageName, label.toString(), systemApp = isSystem)
+
+    /** 添加分身: the confirm sheet names the selected method (a preference read, never a probe). */
+    fun requestClone(pkg: String) {
+        if (cloneJob?.isActive == true || _uiState.value.batchProgress != null) return
+        val source = appFor(pkg, SpaceSegment.Main)?.cloneSource() ?: return
+        val mode = CapabilityRepositoryProvider.get(getApplication()).selectedMode.value
+        val cloned = (_uiState.value.main as? SpaceSegmentState.Content)?.rows?.firstOrNull { it.pkg == pkg }?.cloned == true
+        _cloneSheet.value = CloneSheetState.Confirm(source, cloneMethod(source.systemApp, mode), alreadyCloned = cloned)
+    }
+
+    fun confirmClone() {
+        val confirm = _cloneSheet.value as? CloneSheetState.Confirm ?: return
+        if (confirm.alreadyCloned) return
+        startClone(confirm.source, checkDisabledCopy = true)
+    }
+
+    /** Closes a confirm or finished sheet; a running add cannot be dismissed. */
+    fun dismissClone() {
+        if (_cloneSheet.value !is CloneSheetState.Running) _cloneSheet.value = null
+    }
+
+    /** From the confirm sheet or a retry: runs the add from its gate, publishing every step. */
+    private fun startClone(source: CloneSource, checkDisabledCopy: Boolean = false) {
+        if (cloneJob?.isActive == true || _uiState.value.batchProgress != null) return
+        val context: Context = getApplication()
+        _cloneSheet.value = CloneSheetState.Running(source, CloneProgress.Checking)
+        cloneJob = viewModelScope.launch {
+            if (checkDisabledCopy && reEnableDisabledCopy(context, source)) {
+                _cloneSheet.value = null
+                return@launch
+            }
+            cloneExecutor(context).add(source).collect { step ->
+                when (step) {
+                    is CloneResult.Failed -> {
+                        _cloneSheet.value = null
+                        FailureCenter.report(context, step.failure, source.label,
+                            retry = if (step.failure.retryable()) ownedRetry { startClone(source) } else null)
+                    }
+                    is CloneResult -> {
+                        _cloneSheet.value = CloneSheetState.Finished(source, step)
+                        refresh()
+                    }
+                    else -> _cloneSheet.value = CloneSheetState.Running(source, step)
+                }
+            }
+        }
+    }
+
+    /** A copy that is installed in the dual space but disabled is re-enabled in its own app settings, as before. */
+    private suspend fun reEnableDisabledCopy(context: Context, source: CloneSource): Boolean {
+        val copy = withContext(Dispatchers.IO) {
+            Users.profile?.let { PrismAppListProvider.getInstance(context)[source.pkg, it] }
+        } ?: return false
+        if (!copy.isInstalled || copy.enabled || copy.isHiddenSysPrismAppTreatedAsDisabled) return false
+        val failure = withContext(Dispatchers.IO) { PrismAppControl.launchSystemAppSettings(copy) }
+        if (failure != null) reportFailure(failure, source.label)
+        else setFeedback(prismResolver(context)(R.string.toast_enable_disabled_system_app, emptyArray()), isError = false)
+        return true
+    }
+
+    /** The dual-space install entry (继续安装 / 前往安装); an unreachable entry goes to the failure carrier. */
+    fun openInstallEntry(activity: Activity) {
+        _cloneSheet.value = null
+        com.yzddmr6.prismspace.prism.failure.openInstallEntry(activity)
+    }
+
+    /**
+     * The batch: [runBatchClone] over the one executor, the selected mode's channel resolved once
+     * for the run. Progress names the app being added; the summary keeps the three counts apart and
+     * every failure reason is presented once, with retry over its apps when the reason is transient.
+     */
+    private fun cloneBatch(sources: List<CloneSource>) {
+        if (cloneJob?.isActive == true || _uiState.value.batchProgress != null || sources.isEmpty()) return
+        val context: Context = getApplication()
+        val res: StringResolver = prismResolver(context)
+        _uiState.value = _uiState.value.copy(batchProgress = res(R.string.lz_vm_batch_progress, arrayOf(0, sources.size)))
+        cloneJob = viewModelScope.launch {
+            try {
+                val executor = cloneExecutor(context, ResolveOnce(PrivilegedExecutorProvider.get(context)))
+                val summary = runBatchClone(sources, executor::add) { done, total, current ->
+                    _uiState.value = _uiState.value.copy(
+                        batchProgress = res(R.string.lz_vm_batch_clone_progress, arrayOf(done, total, current.label)),
+                    )
+                }
+                val feedback = batchCloneFeedback(summary.counts, res)
+                // Prepared instead of installed: say which privileged mode was not used, and why.
+                val note = summary.fallback?.let { cloneFallbackNote(it, res) }
+                AppFeedbackBus.emit(feedback.copy(message = listOfNotNull(feedback.message, note).joinToString("\n")))
+                summary.failuresByReason.values.forEach { failed ->
+                    val failure = failed.first().second
+                    val apps = failed.map { it.first }
+                    FailureCenter.report(context, failure, apps.joinToString(", ") { it.label },
+                        retry = if (failure.retryable()) ownedRetry { retryCloneBatch(apps) } else null)
+                }
+            } finally {
+                _uiState.value = _uiState.value.copy(selectedPkgs = null, multiSelectDomain = null, batchProgress = null)
+            }
+            refresh()
+        }
+    }
+
+    /** Retry of a batch reason: one app retries as a single add (its sheet shows progress); several
+     *  rerun as a batch over exactly those apps, selected on the main segment so the batch bar shows progress. */
+    private fun retryCloneBatch(apps: List<CloneSource>) {
+        if (apps.size == 1) return startClone(apps.single())
+        if (cloneJob?.isActive == true || _uiState.value.batchProgress != null) return
+        val pkgs = apps.mapTo(HashSet()) { it.pkg }
+        val rows = (_uiState.value.main as? SpaceSegmentState.Content)?.rows.orEmpty().filter { it.pkg in pkgs }
+        selectSegment(SpaceSegment.Main)
+        _uiState.value = _uiState.value.copy(selectedPkgs = pkgs, multiSelectDomain = rows)
+        cloneBatch(apps)
+    }
+
+    // -----------------------------------------------------------------------
     // Passthroughs — exact PrismAppControl signatures, no Intent
     // -----------------------------------------------------------------------
 
     fun launch(context: Context, pkg: String, segment: SpaceSegment) {
         val app = appFor(pkg, segment) ?: return
-        if (segment == SpaceSegment.Dual) {
-            viewModelScope.launch checkSpace@{
-                if (selectedDualUsability() != SpaceUsability.Usable) {
-                    val fb = launchFeedback(LaunchResult.SpaceNotReady, app.label.toString(), prismResolver(context))
-                    setFeedback(fb.message, isError = fb.isError)
-                    return@checkSpace
-                }
-                PrismAppControl.launch(context, app)
+        val label = app.label.toString()
+        viewModelScope.launch {
+            val failure = if (segment == SpaceSegment.Dual) {
+                // The one opener: space gate, unfreeze and the launch ladder, all off the main thread.
+                (AppOpening.open(context, pkg) as? OpenResult.Failed)?.failure
+            } else {
+                // A main-space app is started in its own user; there is no clone to free.
+                (withContext(Dispatchers.IO) { PrismManager.launchApp(context, pkg, app.user) } as? RouteResult.Fail)?.failure
             }
-            return
+            failure?.let { reportFailure(it, label) }
         }
-        PrismAppControl.launch(context, app)
     }
 
-    /** Fresh usability of the selected dual space — the single source both launch and uninstall
+    /** Fresh usability of the dual space — the single source both launch and uninstall
      *  gating read from. A missing space reads as [SpaceUsability.NotProvisioned]. */
     private suspend fun selectedDualUsability(): SpaceUsability = withContext(Dispatchers.IO) {
-        val sel = _uiState.value.selectedDualSpaceId?.let { spaceRepo.space(it) } ?: spaceRepo.dualSpace()
-        if (sel == null) SpaceUsability.NotProvisioned else spaceRepo.usabilityOf(sel)
+        val dual = spaceRepo.dualSpace()
+        if (dual == null) SpaceUsability.NotProvisioned else spaceRepo.usabilityOf(dual)
     }
 
-    /** Emits the state-specific uninstall guidance for an unusable space; fires no request. */
+    /** Presents the state-specific reason for an unusable space; fires no request. */
     private fun blockUninstallWithGuidance(usability: SpaceUsability) {
-        uninstallGate(usability, prismResolver(getApplication())).guidance
-            ?.let { setFeedback(it, isError = true) }
+        spaceActionGate(usability, "app.uninstall").failure?.let { reportFailure(it) }
     }
 
     fun setFrozen(pkg: String, frozen: Boolean) {
         val app = appFor(pkg, SpaceSegment.Dual) ?: return
         if (frozen && app.isCritical) {
             DiagnosticLog.i(TAG, "freeze refused for critical pkg=$pkg")
-            reportTransientError(prismResolver(getApplication())(R.string.dialog_critical_app_kept_available, emptyArray()))
+            setFeedback(prismResolver(getApplication())(R.string.dialog_critical_app_kept_available, emptyArray()), isError = false)
             return
         }
+        val label = app.label.toString()
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                if (frozen) {
-                    PrismAppControl.freeze(app)
-                } else {
-                    // 解冻 must fully recover: clear both freeze mechanisms so a clone
-                    // paused by either path becomes launchable again.
-                    PrismAppControl.unfreeze(app)
-                    runCatching { PrismAppControl.setSuspended(app, false) }
-                    // Honest dead-end escape: a suspension imposed by the system/root survives
-                    // every in-app lever (cross-suspender protection). Offer the guaranteed
-                    // reinstall path instead of leaving the user with a silently dead button.
-                    if (CloneSuspendRecovery.isSuspended(app.context(), app.user, pkg) == true) {
-                        val suspender = CloneSuspendRecovery
-                            .diagnoseSuspension(app.context(), app.user, pkg, allowSuProbe = false)
-                            ?.suspendingPackage
-                        DiagnosticLog.w(TAG, "unfreeze dead end pkg=$pkg suspender=${suspender ?: "unknown"}")
-                        _uiState.value = _uiState.value.copy(
-                            suspendRecovery = SuspendRecoveryPrompt(pkg, suspender),
-                        )
-                    }
-                }
+            val failure = withContext(Dispatchers.IO) {
+                // 解冻 clears both freeze mechanisms, so a clone frozen by either path opens again.
+                val result = PrismAppControl.changeFrozen(app, frozen)
                 // Re-query the package as a "package change" (add=false) so the cached isHidden reflects
                 // the freeze NOW — add=true would force isHidden=false (that path is for fresh installs).
                 // Without this, refresh() reads a stale snapshot and the badge only flips on screen re-entry.
                 PrismAppListProvider.getInstance(getApplication()).refreshPackage(app.packageName, app.user, false)
+                result
+            }
+            when {
+                failure == null -> setFeedback(prismResolver(getApplication())(
+                    if (frozen) R.string.lz_app_frozen_ok else R.string.lz_app_unfrozen_ok, arrayOf(label)), isError = false)
+                // Honest dead-end escape: a suspension imposed by the system/root survives every
+                // in-app lever (cross-suspender protection). Offer the guaranteed reinstall path
+                // instead of leaving the user with a silently dead button.
+                failure.reason == FailureReason.AppFrozenByOther -> {
+                    val suspender = withContext(Dispatchers.IO) {
+                        CloneSuspendRecovery.diagnoseSuspension(app.context(), app.user, pkg, shell = null)?.suspendingPackage
+                    }
+                    DiagnosticLog.w(TAG, "unfreeze dead end pkg=$pkg suspender=${suspender ?: "unknown"}")
+                    _uiState.value = _uiState.value.copy(suspendRecovery = SuspendRecoveryPrompt(pkg, suspender))
+                }
+                else -> reportFailure(failure, label)
             }
             refresh()
         }
     }
 
-    /** User-confirmed forced recovery: privileged unsuspend across transports first (no data
-     *  loss), reinstall as the last resort. Explicit user action, so probing su is fair. */
+    /** User-confirmed forced recovery: privileged unsuspend first (no data loss), reinstall as the
+     *  last resort. Explicit user action, so the selected mode's channel is resolved live here. */
     fun forceRecoverSuspendedClone() {
         val prompt = _uiState.value.suspendRecovery ?: return
         val app = appFor(prompt.pkg, SpaceSegment.Dual)
@@ -826,9 +976,10 @@ class SpaceViewModel(app: Application, private val savedState: SavedStateHandle)
         if (app == null) return
         val res = prismResolver(getApplication())
         viewModelScope.launch {
+            val privileged = PrivilegedExecutorProvider.get(getApplication()).resolve(ChannelSource.SelectedMode)
             val ok = withContext(Dispatchers.IO) {
                 CloneSuspendRecovery.forceRecoverViaPrivileged(
-                    app.context(), app.user, prompt.pkg, allowSuProbe = true,
+                    app.context(), app.user, prompt.pkg, (privileged as? PrivilegedResolution.Ready)?.shell,
                 )
             }
             if (ok) {
@@ -838,7 +989,10 @@ class SpaceViewModel(app: Application, private val savedState: SavedStateHandle)
                 }
                 refresh()
             } else {
-                setFeedback(res(R.string.lz_space_suspend_reinstall_failed, arrayOf()), isError = true)
+                // Without a ready channel, or when the privileged recovery did not lift it, the clone
+                // stays suspended by the other manager; an unobtainable channel names itself.
+                val reason = (privileged as? PrivilegedResolution.Unavailable)?.reason?.failure ?: FailureReason.AppFrozenByOther
+                reportFailure(Failure(reason, "clone.force_recover", "pkg=${prompt.pkg} channel=$privileged", app.user.toId()), app.label.toString())
             }
         }
     }
@@ -871,7 +1025,7 @@ class SpaceViewModel(app: Application, private val savedState: SavedStateHandle)
         val app = appFor(pkg, SpaceSegment.Dual) ?: return
         if (!app.isSystem) return
         if (!available && app.isCritical) {
-            reportTransientError(prismResolver(getApplication())(R.string.dialog_critical_app_kept_available, emptyArray()))
+            setFeedback(prismResolver(getApplication())(R.string.dialog_critical_app_kept_available, emptyArray()), isError = false)
             return
         }
         viewModelScope.launch {
@@ -882,17 +1036,21 @@ class SpaceViewModel(app: Application, private val savedState: SavedStateHandle)
             val result = withContext(Dispatchers.IO) {
                 SystemAppSelectionClient.setAvailable(context, app.user.toId(), pkg, available)
             }
-            val report = (result as? ProfileBridgeResult.Value)?.value
+            val report = (result as? ShuttleOutcome.Value)?.value
             val label = app.label.toString()
+            fun policyFailure(reason: FailureReason, bucket: String) =
+                reportFailure(Failure(reason, "system_apps.set_available", "pkg=$pkg available=$available policy=$bucket", app.user.toId()), label)
             when {
-                report == null -> setFeedback(profileBridgeFailureMessage(context, result,
-                    res(R.string.toast_cannot_clone, arrayOf(label))), isError = true)
+                report == null -> reportFailure(
+                    result.failureOrNull() ?: Failure(FailureReason.Unexpected, "system_apps.set_available", "pkg=$pkg empty report"),
+                    label,
+                )
                 available && pkg in report.available ->
                     setFeedback(res(R.string.toast_successfully_cloned, arrayOf(label)), isError = false)
                 !available && pkg in report.unavailable ->
                     setFeedback(res(R.string.lz_app_removed_system_from_space, arrayOf(label)), isError = false)
-                pkg in report.absent -> setFeedback(res(R.string.lz_sysapp_picker_result_issues, arrayOf(1, 0)), isError = true)
-                else -> setFeedback(res(R.string.lz_sysapp_picker_result_issues, arrayOf(0, 1)), isError = true)
+                pkg in report.absent -> policyFailure(FailureReason.AppMissing, "absent")
+                else -> policyFailure(FailureReason.PolicyRestricted, if (pkg in report.failed) "failed" else "refused")
             }
             reloads.request(SpaceReloadRequest(setOf(app.user.toId()), reason = "policy"))
         }
@@ -908,9 +1066,10 @@ class SpaceViewModel(app: Application, private val savedState: SavedStateHandle)
             labelLocale = locale
             reloads.request(SpaceReloadRequest())
         }
-        viewModelScope.launch { stateRepo.refresh("space_resumed") }
+        stateRepo.requestFromScreen("space")
         // Space facts are a data class StateFlow: an unchanged state never re-emits, so launchability
-        // (an app may toggle its own launcher entry while away) must be re-read explicitly.
+        // (an app may toggle its own launcher entry while away) must be re-read explicitly. Through the
+        // serial reload queue, which never writes an interaction field.
         val dualUsers = _uiState.value.spaces.filter { it.kind == PrismSpaceKind.Dual }.mapTo(HashSet()) { it.userId }
         if (dualUsers.isNotEmpty()) reloads.request(SpaceReloadRequest(dualUsers, reason = "resume"))
     }
@@ -986,9 +1145,9 @@ class SpaceViewModel(app: Application, private val savedState: SavedStateHandle)
                 is UninstallLaunchReply.Failed -> {
                     PrismAppControl.logUninstallLaunchOutcome(
                         request.packageName, system, launched = false,
-                        failureReason = reply.reason ?: reply.message,
+                        failureReason = reply.failure.reason.code,
                     )
-                    reply.message?.let { setFeedback(it, isError = true) }
+                    reportFailure(reply.failure, appFor(request.packageName, SpaceSegment.Dual)?.label?.toString())
                     val mainExists = withContext(Dispatchers.IO) { mainCopyExists(request.packageName) }
                     completeUninstallTransition(UninstallQueueReducer.launchFailed(uninstallQueue, mainExists))
                 }
@@ -1000,9 +1159,8 @@ class SpaceViewModel(app: Application, private val savedState: SavedStateHandle)
      *  their verified outcomes; unlaunched heads are honestly reported as not attempted. */
     private fun abortUninstallQueue(usability: SpaceUsability) {
         val res = prismResolver(getApplication())
-        val guidance = uninstallGate(usability, res).guidance
-            ?: res(R.string.prompt_space_not_ready, emptyArray())
-        AppFeedbackBus.emit(uninstallAbortFeedback(uninstallQueue, uninstallSkipped, guidance, res))
+        AppFeedbackBus.emit(uninstallAbortFeedback(uninstallQueue, uninstallSkipped, res))
+        spaceActionGate(usability, "app.uninstall").failure?.let { reportFailure(it) }
         uninstallValidationJob?.cancel()
         uninstallQueue = UninstallQueueState()
         uninstallSkipped = 0
@@ -1094,10 +1252,16 @@ class SpaceViewModel(app: Application, private val savedState: SavedStateHandle)
 
     fun openSystemSettings(pkg: String, segment: SpaceSegment) {
         val app = appFor(pkg, segment) ?: return
+        val wasFrozen = app.isHidden || app.isSuspended
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                PrismAppControl.launchSystemAppSettings(app)
+            // A frozen clone is unfrozen first (the sheet says so); a failed unfreeze or start is presented.
+            val failure = withContext(Dispatchers.IO) {
+                PrismAppControl.launchSystemAppSettings(app).also {
+                    if (wasFrozen) PrismAppListProvider.getInstance(getApplication()).refreshPackage(app.packageName, app.user, false)
+                }
             }
+            failure?.let { reportFailure(it, app.label.toString()) }
+            if (wasFrozen) refresh()
         }
     }
 

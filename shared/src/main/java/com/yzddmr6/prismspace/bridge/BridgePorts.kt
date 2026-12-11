@@ -3,16 +3,15 @@ package com.yzddmr6.prismspace.bridge
 import android.content.Context
 import com.yzddmr6.prismspace.analytics.DiagnosticLog
 import com.yzddmr6.prismspace.shared.BuildConfig
-import com.yzddmr6.prismspace.shared.R
 import java.util.concurrent.CopyOnWriteArrayList
 
 interface AppControlPort {
     fun setAppFrozen(context: Context, packageName: String, frozen: Boolean): Boolean
-    fun ensureAppHiddenState(context: Context, packageName: String, hidden: Boolean): Boolean
     fun setPackageSuspended(context: Context, packageName: String, suspended: Boolean): Boolean
-    fun setPackagesSuspended(context: Context, packageNames: List<String>, suspended: Boolean): Array<String>
     fun setPackagesFrozen(context: Context, packageNames: List<String>, frozen: Boolean): Array<String>
     fun ensureAppFreeToLaunch(context: Context, packageName: String): String
+    fun registerLaunchRelay(context: Context, nonce: String, packageName: String, entryAction: String?): Boolean
+    fun awaitLaunchRelay(context: Context, nonce: String): String
 }
 
 interface FileBridgePort {
@@ -55,22 +54,10 @@ interface AppListPort {
 }
 
 interface ShortcutPort {
-    fun prepareProfileLaunch(
-        context: Context,
-        packageName: String,
-        action: String?,
-        dataUri: String?,
-        categories: List<String>,
-    ): Boolean
-    fun cancelProfileLaunch(context: Context)
     fun updateAll(context: Context, dynamicLabel: Boolean): Boolean
     fun removeInParent(context: Context, packageName: String, profileUserId: Int): Boolean
     fun refreshInParent(context: Context, packageName: String, profileUserId: Int): Boolean
     fun queryDynamicLabelEnabled(context: Context): Boolean
-}
-
-interface InstallerPort {
-    fun notifyPackageRestarted(context: Context, packageName: String, uid: Int, uptimeMillis: Long): Boolean
 }
 
 data class BridgeHandlers(
@@ -78,14 +65,13 @@ data class BridgeHandlers(
     val fileBridge: FileBridgePort?,
     val appList: AppListPort?,
     val shortcut: ShortcutPort?,
-    val installer: InstallerPort?,
 ) {
-    fun missing(requireInstaller: Boolean = false): List<String> = buildList {
+    /** Every operation family in the protocol catalog must be assembled; none is optional. */
+    fun missing(): List<String> = buildList {
         if (appControl == null) add("app_control")
         if (fileBridge == null) add("file_bridge")
         if (appList == null) add("app_list")
         if (shortcut == null) add("shortcut")
-        if (requireInstaller && installer == null) add("installer")
     }
 }
 
@@ -94,7 +80,6 @@ class BridgeHandlersBuilder internal constructor() {
     private var fileBridge: FileBridgePort? = null
     private var appList: AppListPort? = null
     private var shortcut: ShortcutPort? = null
-    private var installer: InstallerPort? = null
 
     fun appControl(port: AppControlPort) {
         check(appControl == null) { "AppControlPort already contributed" }
@@ -116,12 +101,7 @@ class BridgeHandlersBuilder internal constructor() {
         shortcut = port
     }
 
-    fun installer(port: InstallerPort) {
-        check(installer == null) { "InstallerPort already contributed" }
-        installer = port
-    }
-
-    internal fun build() = BridgeHandlers(appControl, fileBridge, appList, shortcut, installer)
+    internal fun build() = BridgeHandlers(appControl, fileBridge, appList, shortcut)
 }
 
 fun interface BridgePortsContributor {
@@ -157,14 +137,14 @@ object BridgePorts {
     }
 
     /** The command provider owns assembly, after higher-initOrder contributors have registered. */
-    fun installRegistered(context: Context) {
+    fun installRegistered() {
         if (!BridgePortsContributors.hasContributors()) return
         install(BridgePortsContributors.assemble())
-        verifyInstalled(context.resources.getBoolean(R.bool.bridge_require_installer_port))
+        verifyInstalled()
     }
 
-    fun verifyInstalled(requireInstaller: Boolean) {
-        val missing = installed?.missing(requireInstaller).orEmpty().ifEmpty {
+    fun verifyInstalled() {
+        val missing = installed?.missing().orEmpty().ifEmpty {
             if (installed == null) listOf("installation") else emptyList()
         }
         if (missing.isEmpty()) return

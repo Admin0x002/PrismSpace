@@ -1,5 +1,12 @@
 package com.yzddmr6.prismspace.settings.profile
 
+import com.yzddmr6.prismspace.prism.compose.nav.whenResumed
+import com.yzddmr6.prismspace.failure.Failure
+import com.yzddmr6.prismspace.failure.FailureReason
+import com.yzddmr6.prismspace.failure.failureDetail
+import com.yzddmr6.prismspace.failure.record
+import com.yzddmr6.prismspace.prism.failure.FailureCenter
+import com.yzddmr6.prismspace.prism.failure.openUnknownSourcesSettings
 import android.content.BroadcastReceiver
 import android.content.ContentUris
 import android.content.Context
@@ -7,6 +14,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.app.PendingIntent
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -14,15 +22,11 @@ import android.os.Build
 import android.os.SystemClock
 import android.provider.MediaStore
 import com.yzddmr6.prismspace.analytics.DiagnosticLog
-import android.widget.Toast
-import com.yzddmr6.prismspace.mobile.R
 import com.yzddmr6.prismspace.prism.service.FileTransferPolicy
 import com.yzddmr6.prismspace.prism.transfer.TransferLedger
-import com.yzddmr6.prismspace.util.PrismLocale
 import com.yzddmr6.prismspace.bridge.Bridge
 import com.yzddmr6.prismspace.bridge.BridgeTargets
 import com.yzddmr6.prismspace.bridge.CompleteClonePreparation
-import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -37,6 +41,10 @@ import kotlinx.coroutines.flow.asStateFlow
  *  - the system "confirm install" UI is routed by PackageInstaller to the real system installer, NOT
  *    via an ACTION_VIEW resolve — so a hijacked APK default handler (e.g. Termux) can't intercept it;
  *  - all splits go into one session → split apps (X/Twitter) actually install.
+ *
+ * The verdict of a session is [installVerdict] over the post-install facts; at most one session per
+ * package runs at a time ([busy]); an install that had to send the user to the "install unknown
+ * apps" page continues by itself when the entry resumes with the permission granted.
  */
 object ProfileApkInstaller {
 
@@ -45,35 +53,18 @@ object ProfileApkInstaller {
     private const val EXTRA_BASE = "base"
     private const val EXTRA_PACKAGE = "package"
 
-    /**
-     * What we know about a session we started, kept until its result arrives. The timing is the only
-     * way to tell a vendor installer's own refusal from a real user cancel: both report
-     * `INSTALL_FAILED_ABORTED: User rejected permissions`.
-     */
-    private class PendingSession(val apks: List<Uri>) {
-        @Volatile var sessionId: Int = -1
-        /** elapsedRealtime when the confirm activity was launched; null until then. */
-        @Volatile var pendingAt: Long? = null
-        /** "<package>/<versionName>" of the confirmation activity, for diagnostics and the dialog. */
-        @Volatile var installerLabel: String? = null
-    }
+    private val sessions = InstallSessions()
+    private val unknownSources = UnknownSourcesResume()
 
-    private val sessions = ConcurrentHashMap<String, PendingSession>()
+    /** Packages whose install session is being written or awaits its result: their install entry is busy. */
+    val busy: StateFlow<Set<String>> = sessions.busy
 
-    private val outcomeState = MutableStateFlow<ProfileInstallOutcome?>(null)
+    private val installedState = MutableStateFlow<String?>(null)
 
-    /**
-     * Latest install outcome that still needs the user's attention (refusal or plain failure).
-     * The profile entry screen renders it as a dialog; success and user cancel are toasts.
-     */
-    val lastOutcome: StateFlow<ProfileInstallOutcome?> = outcomeState.asStateFlow()
+    /** The label of the app whose install was just verified, shown by the entry until dismissed. */
+    val lastInstalled: StateFlow<String?> = installedState.asStateFlow()
 
-    /** Dismiss the dialog. */
-    fun consumeOutcome() { outcomeState.value = null }
-
-    /** The single-file APK set behind [lastOutcome], offered to the system installer by the dialog. */
-    @Volatile private var refusedApk: Uri? = null
-    @Volatile private var refusedPackage: String? = null
+    fun consumeInstalled() { installedState.value = null }
 
     /** True when the copied base/split APK files for this package still exist in this space. */
     fun hasCopiedApkSet(context: Context, pkg: String, label: String): Boolean =
@@ -84,37 +75,38 @@ object ProfileApkInstaller {
      * "<safeBase>.apk" + "<safeBase>.splitN.apk" where safeBase is the stable package name.
      * The former label-package namespace remains readable for already prepared transfers.
      * Must be called from a foreground context (the entry screen) so the confirm dialog can launch.
+     * A tap while this package's session runs is ignored.
      */
     fun install(context: Context, pkg: String, label: String) {
         val appCtx = context.applicationContext
-        val loc = PrismLocale.wrap(context)
         DiagnosticLog.i(TAG, "profile apk install requested pkg=$pkg label=$label")
         // A no-privilege session install needs PrismSpace's own "install unknown apps" op.
-        // Some ROMs block immediately when it is missing, so guide the user to grant it first.
-        // Cleared DISALLOW_INSTALL_UNKNOWN_SOURCES is necessary but not sufficient.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !appCtx.packageManager.canRequestPackageInstalls()) {
+        // Some ROMs block immediately when it is missing, so the user grants it first; the install
+        // continues when the entry resumes with it granted (onEntryResumed).
+        if (!canInstallPackages(appCtx)) {
             DiagnosticLog.i(TAG, "profile apk install needs unknown-source permission pkg=$pkg")
-            runCatching {
-                context.startActivity(
-                    Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${appCtx.packageName}"))
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            }
-            Toast.makeText(context, loc.getString(R.string.lz_pf_install_need_perm), Toast.LENGTH_LONG).show()
+            unknownSources.await(pkg, label)
+            openUnknownSourcesSettings(context)
             return
         }
-        val safeBase = safeBases(label, pkg).first()
-        val uris = copiedApkSet(appCtx, pkg, label)
-        if (uris.isEmpty()) {
-            DiagnosticLog.w(TAG, "profile apk install has no copied apk set pkg=$pkg safeBase=$safeBase")
-            Toast.makeText(context, loc.getString(R.string.lz_pf_install_no_apk), Toast.LENGTH_LONG).show(); return
+        val pending = sessions.begin(pkg, label) ?: run {
+            DiagnosticLog.i(TAG, "profile apk install already running pkg=$pkg; tap ignored")
+            return
         }
+        pending.host = com.yzddmr6.prismspace.util.Activities.findActivityFrom(context)?.let { java.lang.ref.WeakReference(it) }
         registerResultReceiver(appCtx)
-        val pending = PendingSession(uris)
-        sessions[pkg] = pending
-        DiagnosticLog.i(TAG, "profile apk install session start pkg=$pkg files=${uris.size}")
-        Toast.makeText(context, loc.getString(R.string.lz_pf_install_started), Toast.LENGTH_SHORT).show()
         Thread {
+            val safeBase = safeBases(label, pkg).first()
             try {
+                val uris = copiedApkSet(appCtx, pkg, label)
+                if (uris.isEmpty()) {
+                    sessions.finish(pkg)
+                    FailureCenter.report(appCtx, Failure(FailureReason.SourceUnreadable, INSTALL_OPERATION, "pkg=$pkg safeBase=$safeBase no copied apk set"), subject = label)
+                    return@Thread
+                }
+                pending.apks = uris
+                pending.expectedVersion = archiveVersion(appCtx, uris)
+                DiagnosticLog.i(TAG, "profile apk install session start pkg=$pkg files=${uris.size} expectedVersion=${pending.expectedVersion}")
                 val installer = appCtx.packageManager.packageInstaller
                 val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
                 runCatching { params.setAppPackageName(pkg) }
@@ -139,12 +131,39 @@ object ProfileApkInstaller {
                     DiagnosticLog.i(TAG, "profile apk install session committed pkg=$pkg sessionId=$sessionId")
                 }
             } catch (e: Exception) {
-                sessions.remove(pkg)
-                DiagnosticLog.e(TAG, "session install failed for $pkg", e)
-                showToast(appCtx, loc.getString(R.string.lz_pf_install_failed, e.message ?: e.javaClass.simpleName))
+                sessions.finish(pkg)
+                // design D5: the copied set could not be streamed into the session.
+                FailureCenter.report(appCtx, Failure(FailureReason.SourceUnreadable, INSTALL_OPERATION, "pkg=$pkg session: " + e.failureDetail()), subject = label)
             }
         }.start()
     }
+
+    /**
+     * The entry came to the foreground. Continues the install that waited for the "install unknown
+     * apps" permission (explained once when it is still missing), and releases a session the system
+     * dropped without a result so its button does not stay busy.
+     */
+    fun onEntryResumed(context: Context) {
+        val appCtx = context.applicationContext
+        val installer = appCtx.packageManager.packageInstaller
+        sessions.stale { id -> runCatching { installer.getSessionInfo(id) != null }.getOrDefault(true) }.forEach { pkg ->
+            DiagnosticLog.w(TAG, "profile apk install session gone without result pkg=$pkg")
+            sessions.finish(pkg)
+        }
+        when (val step = unknownSources.onResume(canInstallPackages(appCtx))) {
+            is UnknownSourcesResume.Step.Continue -> {
+                DiagnosticLog.i(TAG, "profile apk install continues after unknown-source grant pkg=${step.pkg}")
+                install(context, step.pkg, step.label)
+            }
+            is UnknownSourcesResume.Step.Remind -> FailureCenter.report(
+                context, Failure(FailureReason.UnknownSourcesNotAllowed, INSTALL_OPERATION, "pkg=${step.pkg} not granted on return"), subject = step.label,
+            )
+            null -> Unit
+        }
+    }
+
+    private fun canInstallPackages(context: Context): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls()
 
     /**
      * The suite to install: the URIs the ledger recorded when this suite was published (every one must
@@ -199,85 +218,54 @@ object ProfileApkInstaller {
         FileTransferPolicy.safeDisplayName("$label-$pkg"),
     ).distinct()
 
+    /** The version the copied set carries, read from its first parseable APK; null when none parses. */
+    private fun archiveVersion(context: Context, uris: List<Uri>): Long? = uris.firstNotNullOfOrNull { uri ->
+        runCatching {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageArchiveInfo("/proc/self/fd/${pfd.fd}", 0)?.let(::versionOf)
+            }
+        }.onFailure { DiagnosticLog.w(TAG, "apk version unreadable uri=$uri exception=${it.javaClass.simpleName}") }.getOrNull()
+    }
+
+    /** The version of [pkg] installed for this user right now; null = not installed. Package state, not the session's claim. */
+    private fun installedVersion(c: Context, pkg: String?): Long? {
+        if (pkg.isNullOrBlank()) return null
+        return try {
+            @Suppress("DEPRECATION")
+            val info = c.packageManager.getPackageInfo(pkg, PackageManager.MATCH_UNINSTALLED_PACKAGES)
+            val installed = (info.applicationInfo?.flags ?: 0) and ApplicationInfo.FLAG_INSTALLED != 0
+            if (installed) versionOf(info) else null
+        } catch (_: PackageManager.NameNotFoundException) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun versionOf(info: PackageInfo): Long =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else info.versionCode.toLong()
+
     @Volatile private var receiverRegistered = false
     private fun registerResultReceiver(appCtx: Context) {
         if (receiverRegistered) return
         receiverRegistered = true
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(c: Context, intent: Intent) {
-                val loc = PrismLocale.wrap(c)
-                when (val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
-                    PackageInstaller.STATUS_PENDING_USER_ACTION -> {
-                        DiagnosticLog.i(TAG, "profile apk install pending user confirm")
-                        // Foreground confirm — the user just tapped 安装, so the app is foreground and BAL allows it.
-                        @Suppress("DEPRECATION") val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
-                        if (confirm != null) {
-                            confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            runCatching { c.startActivity(confirm) }
-                                .onSuccess {
-                                    // The clock starts only once the confirmation is really on screen:
-                                    // an abort arriving before a human could answer is the installer's own.
-                                    val pending = intent.getStringExtra(EXTRA_PACKAGE)?.let { sessions[it] }
-                                    val installer = confirmInstallerLabel(c, confirm)
-                                    pending?.installerLabel = installer
-                                    pending?.pendingAt = SystemClock.elapsedRealtime()
-                                    val sessionId = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, pending?.sessionId ?: -1)
-                                    DiagnosticLog.i(TAG, "profile apk install confirm launched installer=$installer sessionId=$sessionId")
-                                }
-                                .onFailure { DiagnosticLog.e(TAG, "cannot launch install confirm", it) }
-                        }
+                val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+                if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) return confirm(c, intent)
+                // Every terminal status, success included, is settled by the post-install facts, off the main thread.
+                val async = goAsync()
+                Thread {
+                    try {
+                        settle(c, intent, status)
+                    } catch (error: Throwable) {
+                        DiagnosticLog.e(TAG, "profile apk install settle failed", error)
+                    } finally {
+                        async.finish()
                     }
-                    PackageInstaller.STATUS_SUCCESS -> {
-                        val packageName = intent.getStringExtra(EXTRA_PACKAGE)
-                        packageName?.let { sessions.remove(it) }
-                        DiagnosticLog.i(TAG, "profile apk install success pkg=$packageName")
-                        completeInstall(c, loc, packageName)
-                    }
-                    else -> {
-                        val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "status=$status"
-                        val packageName = intent.getStringExtra(EXTRA_PACKAGE)
-                        val pending = packageName?.let { sessions.remove(it) }
-                        // A vendor installer may install the app itself and still abort the session
-                        // (cf. F-Droid #2837), so believe the package state, not the status code.
-                        val installedNow = packageName != null && isInstalledHere(c, packageName)
-                        val elapsedMs = pending?.pendingAt?.let { SystemClock.elapsedRealtime() - it }
-                        // The APK set lives in MediaStore (content URIs); there is no file path to feed
-                        // getPackageArchiveInfo cheaply, so the version comparison is skipped and the
-                        // installed flag decides. Only packages absent from this profile are offered
-                        // for install, so the flag flipping to true means this session landed.
-                        val apks = pending?.apks
-                            ?: intent.getStringExtra(EXTRA_BASE)?.let { queryExactApkSet(c.applicationContext, it) }
-                            ?: emptyList()
-                        val outcome = profileInstallOutcome(
-                            status = status,
-                            message = msg,
-                            installedNow = installedNow,
-                            elapsedMs = elapsedMs,
-                            apkCount = apks.size,
-                            installerLabel = pending?.installerLabel,
-                        )
-                        when (outcome) {
-                            is ProfileInstallOutcome.Succeeded -> {
-                                DiagnosticLog.w(TAG, "profile apk install verdict=Succeeded despite status=$status pkg=$packageName message=$msg")
-                                completeInstall(c, loc, packageName)
-                            }
-                            is ProfileInstallOutcome.Refused -> {
-                                DiagnosticLog.w(TAG, "profile apk install refused by system installer status=$status message=$msg elapsedMs=$elapsedMs installer=${pending?.installerLabel}")
-                                refusedApk = apks.singleOrNull()
-                                refusedPackage = packageName
-                                outcomeState.value = outcome
-                            }
-                            is ProfileInstallOutcome.Cancelled -> {
-                                DiagnosticLog.i(TAG, "profile apk install verdict=UserCancelled pkg=$packageName elapsedMs=$elapsedMs")
-                                Toast.makeText(c, loc.getString(R.string.lz_pf_install_cancelled), Toast.LENGTH_LONG).show()
-                            }
-                            is ProfileInstallOutcome.Failed -> {
-                                DiagnosticLog.w(TAG, "profile apk install failed status=$status message=$msg")
-                                outcomeState.value = outcome
-                            }
-                        }
-                    }
-                }
+                }.start()
             }
         }
         val filter = IntentFilter(ACTION_RESULT)
@@ -287,38 +275,73 @@ object ProfileApkInstaller {
     }
 
     /**
-     * A verified install: tell the user and let the parent close the pending clone preparation.
-     * Reached from STATUS_SUCCESS and from an aborted session whose package is installed anyway.
+     * The system confirmation, ready after the session was written (an asynchronous wait): shown while the
+     * entry whose 安装 was tapped is in front, otherwise when the user is back on it (design D7). Without a
+     * known entry (it was never captured) it is shown at once, as before (logged by [whenResumed]).
      */
-    private fun BroadcastReceiver.completeInstall(c: Context, loc: Context, packageName: String?) {
-        Toast.makeText(c, loc.getString(R.string.lz_pf_install_success), Toast.LENGTH_LONG).show()
-        if (packageName.isNullOrBlank()) return
-        val async = goAsync()
-        Thread {
-            try {
-                val target = BridgeTargets.parentFresh(c.applicationContext)
-                val outcome = target?.let {
-                    Bridge.inParent(c.applicationContext, it)
-                        .execute(CompleteClonePreparation(packageName))
+    private fun confirm(c: Context, intent: Intent) {
+        DiagnosticLog.i(TAG, "profile apk install pending user confirm")
+        val packageName = intent.getStringExtra(EXTRA_PACKAGE)
+        val pending = packageName?.let { sessions[it] }
+        val sessionId = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, pending?.sessionId ?: -1)
+        @Suppress("DEPRECATION") val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT) ?: return
+        confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        whenResumed(pending?.host?.get(), "install_confirm") {
+            runCatching { c.startActivity(confirm) }
+                .onSuccess {
+                    // Marks the session as confirming (a dropped one is released on resume); the
+                    // installer's identity is diagnostics only.
+                    val installer = confirmInstallerLabel(c, confirm)
+                    pending?.installerLabel = installer
+                    pending?.pendingAt = SystemClock.elapsedRealtime()
+                    DiagnosticLog.i(TAG, "profile apk install confirm launched installer=$installer sessionId=$sessionId")
                 }
-                DiagnosticLog.i(TAG, "parent pending clone completion pkg=$packageName outcome=${outcome?.javaClass?.simpleName}")
-            } catch (error: Throwable) {
-                DiagnosticLog.e(TAG, "parent pending clone completion failed pkg=$packageName", error)
-            } finally {
-                async.finish()
-            }
-        }.start()
+                .onFailure {
+                    // issue #29: the confirmation page did not open; the user must see it, and the
+                    // session is given up so the entry is not left busy.
+                    runCatching { c.packageManager.packageInstaller.abandonSession(sessionId) }
+                    packageName?.let { sessions.finish(it) }
+                    FailureCenter.report(c, Failure(FailureReason.InstallerConfirmUnavailable, INSTALL_OPERATION, "pkg=$packageName " + it.failureDetail()),
+                        subject = pending?.label)
+                }
+        }
     }
 
-    /** Is [pkg] installed for this user right now? Package state, not the session's own claim. */
-    private fun isInstalledHere(c: Context, pkg: String): Boolean = try {
-        @Suppress("DEPRECATION")
-        val info = c.packageManager.getApplicationInfo(pkg, PackageManager.MATCH_UNINSTALLED_PACKAGES)
-        info.flags and ApplicationInfo.FLAG_INSTALLED != 0
-    } catch (_: PackageManager.NameNotFoundException) {
-        false
-    } catch (_: RuntimeException) {
-        false
+    private fun settle(c: Context, intent: Intent, status: Int) {
+        val packageName = intent.getStringExtra(EXTRA_PACKAGE)
+        val pending = packageName?.let { sessions.finish(it) }
+        val apks = pending?.apks?.takeIf { it.isNotEmpty() }
+            ?: intent.getStringExtra(EXTRA_BASE)?.let { queryExactApkSet(c.applicationContext, it) }
+            ?: emptyList()
+        val finished = FinishedInstall(
+            pkg = packageName,
+            status = status,
+            message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE),
+            installedVersion = installedVersion(c, packageName),
+            expectedVersion = pending?.expectedVersion ?: archiveVersion(c.applicationContext, apks),
+            installerLabel = pending?.installerLabel,
+        )
+        val verdict = settleInstall(finished, object : InstallSettlement {
+            override fun installed(pkg: String) {
+                installedState.value = pending?.label ?: pkg
+                completeInParent(c, pkg)
+            }
+
+            override fun failed(failure: Failure) = FailureCenter.report(c, failure, subject = pending?.label)
+        })
+        DiagnosticLog.i(TAG, "profile apk install verdict=${verdict.javaClass.simpleName} pkg=$packageName status=$status " +
+            "installed=${finished.installedVersion} expected=${finished.expectedVersion}")
+    }
+
+    /** A verified install: the parent closes the pending clone preparation of exactly [pkg]. */
+    private fun completeInParent(c: Context, pkg: String) {
+        try {
+            val target = BridgeTargets.parentFresh(c.applicationContext)
+            val outcome = target?.let { Bridge.inParent(c.applicationContext, it).execute(CompleteClonePreparation(pkg)) }
+            DiagnosticLog.i(TAG, "parent pending clone completion pkg=$pkg outcome=${outcome?.javaClass?.simpleName}")
+        } catch (error: Throwable) {
+            DiagnosticLog.e(TAG, "parent pending clone completion failed pkg=$pkg", error)
+        }
     }
 
     /** "<package>/<versionName>" of the activity the system routed the confirmation to. */
@@ -330,43 +353,5 @@ object ProfileApkInstaller {
         if (version.isNullOrBlank()) installerPkg else "$installerPkg/$version"
     }.getOrNull()
 
-    /**
-     * Hand the single copied APK to the system installer after the session was refused. Same probe
-     * as SystemAppsManager uses for the critical installer activity, so a hijacked APK default
-     * handler cannot take this over.
-     */
-    fun openRefusedWithSystemInstaller(context: Context) {
-        val loc = PrismLocale.wrap(context)
-        val uri = refusedApk
-        val installerPkg = systemInstallerPackage(context)
-        if (uri == null || installerPkg == null) {
-            DiagnosticLog.w(TAG, "profile apk install open with system installer unavailable pkg=$refusedPackage installer=$installerPkg hasApk=${uri != null}")
-            Toast.makeText(context, loc.getString(R.string.lz_pf_open_fail), Toast.LENGTH_LONG).show()
-            return
-        }
-        val view = Intent(Intent.ACTION_VIEW)
-            .setDataAndType(uri, "application/vnd.android.package-archive")
-            .setPackage(installerPkg)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        runCatching { context.startActivity(view) }
-            .onSuccess { DiagnosticLog.i(TAG, "profile apk install open with system installer pkg=$refusedPackage installer=$installerPkg") }
-            .onFailure {
-                DiagnosticLog.e(TAG, "profile apk install open with system installer failed pkg=$refusedPackage installer=$installerPkg", it)
-                Toast.makeText(context, loc.getString(R.string.lz_pf_open_fail), Toast.LENGTH_LONG).show()
-            }
-    }
 
-    private fun systemInstallerPackage(context: Context): String? = runCatching {
-        @Suppress("DEPRECATION")
-        context.packageManager.resolveActivity(
-            Intent(Intent.ACTION_INSTALL_PACKAGE).setData(Uri.fromParts("file", "dummy.apk", null)),
-            PackageManager.MATCH_DEFAULT_ONLY,
-        )?.activityInfo?.packageName
-    }.getOrNull()
-
-    private fun showToast(appCtx: Context, msg: String) {
-        android.os.Handler(android.os.Looper.getMainLooper()).post {
-            Toast.makeText(appCtx, msg, Toast.LENGTH_LONG).show()
-        }
-    }
 }

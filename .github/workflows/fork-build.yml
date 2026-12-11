@@ -6,11 +6,11 @@ on:
       variant:
         description: 'Gradle task to build (both variants are signed with the stable fork key)'
         required: true
-        default: ':assembly:assembleCompleteNormalDebug'
+        default: ':assembly:assembleDebug'
         type: choice
         options:
-          - ':assembly:assembleCompleteNormalDebug'
-          - ':assembly:assembleCompleteNormalRelease'
+          - ':assembly:assembleDebug'
+          - ':assembly:assembleRelease'
 
 permissions:
   contents: read
@@ -60,7 +60,7 @@ jobs:
           PRISM_KEYSTORE_PASSWORD: ${{ secrets.PRISM_KEYSTORE_PASSWORD }}
           PRISM_KEY_ALIAS: ${{ secrets.PRISM_KEY_ALIAS }}
           PRISM_KEY_PASSWORD: ${{ secrets.PRISM_KEY_PASSWORD }}
-        run: ./gradlew --no-daemon --max-workers=2 :shared:testDebugUnitTest :mobile:testDebugUnitTest
+        run: ./gradlew --no-daemon --max-workers=2 :shared:testDebugUnitTest :engine:testDebugUnitTest :mobile:testDebugUnitTest
 
       - name: Build
         env:

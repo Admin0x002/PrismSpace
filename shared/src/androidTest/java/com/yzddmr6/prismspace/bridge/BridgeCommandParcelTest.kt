@@ -8,6 +8,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.yzddmr6.prismspace.failure.Failure
+import com.yzddmr6.prismspace.failure.FailureReason
+import com.yzddmr6.prismspace.shuttle.ShuttleOutcome
 import com.yzddmr6.prismspace.shuttle.ShuttleProvider
 
 class BridgeCommandParcelTest {
@@ -16,11 +19,12 @@ class BridgeCommandParcelTest {
         assertRoundTrip(Ping, true)
         assertRoundTrip(QueryPendingClonePreparations, listOf("one", "two"))
         assertRoundTrip(SetAppFrozen("pkg", true), true)
-        assertRoundTrip(EnsureAppHiddenState("pkg", false), false)
         assertRoundTrip(SetPackageSuspended("pkg", true), true)
-        assertRoundTrip(SetPackagesSuspended(listOf("a", "b"), false), arrayOf("b"))
         assertRoundTrip(SetPackagesFrozen(listOf("a", "b"), true), arrayOf("a"))
         assertRoundTrip(EnsureAppFreeToLaunch("pkg"), "reason")
+        assertRoundTrip(RegisterLaunchRelay("0123456789abcdef0123456789abcdef", "pkg", "android.settings.SETTINGS"), true)
+        assertRoundTrip(RegisterLaunchRelay("0123456789abcdef0123456789abcdef", "pkg", null), false)
+        assertRoundTrip(AwaitLaunchRelay("0123456789abcdef0123456789abcdef"), "started")
         assertRoundTrip(
             QuerySystemAppSelectionPage(0, 50),
             SystemAppSelectionPage(
@@ -93,25 +97,9 @@ class BridgeCommandParcelTest {
             assertRoundTrip(WipeProfile, false)
             assertRoundTrip(QueryParentIsProfileOwner, true)
             assertRoundTrip(QueryVendorCloneProfilePresence, com.yzddmr6.prismspace.util.CloneProfilePresence.Present)
-            assertRoundTrip(SaveProfileName(10, "Work"), true)
             assertRoundTrip(EstablishBackwardGrant, Unit)
             assertRoundTrip(SetAppOpMode("pkg", 1, 2, 1_000_001), Unit)
-            assertRoundTrip(NotifyPackageRestarted("pkg", 1_000_001, 123L), true)
             assertRoundTrip(StartProfileDeactivation(10), Unit)
-            assertRoundTrip(
-                UnfreezeAndLaunchApp("pkg"),
-                LaunchOutcomeDto(LaunchOutcomeKind.Unknown, "reason"),
-            )
-            assertRoundTrip(
-                PrepareProfileShortcutLaunch(
-                    "pkg",
-                    "android.intent.action.VIEW",
-                    "https://example.test/path#fragment",
-                    listOf("android.intent.category.BROWSABLE"),
-                ),
-                true,
-            )
-            assertRoundTrip(CancelProfileShortcutLaunch, Unit)
             assertRoundTrip(OpenAppDetailsInProfile("pkg"), Unit)
             assertRoundTrip(RequestAppUninstall("pkg"), UninstallLaunchDto(UninstallLaunchKind.Failed, "reason"))
             assertRoundTrip(RequestAppUninstall("pkg"), UninstallLaunchDto(UninstallLaunchKind.Prepared))
@@ -134,26 +122,35 @@ class BridgeCommandParcelTest {
     @Test fun providerSetsCommandClassLoaderBeforeFirstBundleRead() {
         val request = roundTripBundleWithoutClassLoader(BridgeWire.request(Ping))
         val response = requireNotNull(ShuttleProvider().call("wrong.method", null, request))
-        val error = runCatching { BridgeWire.decode(Ping, response) }.exceptionOrNull()
+        val failure = (BridgeWire.decode(Ping, response) as ShuttleOutcome.Failed).failure
 
-        assertTrue(error is BridgeExecutionException)
-        assertEquals(BridgeErrorCategory.InvalidRequest, (error as BridgeExecutionException).bridgeError.category)
-        assertEquals("method=wrong.method", error.bridgeError.message)
+        assertEquals(FailureReason.InvalidRequest, failure.reason)
+        assertEquals("method=wrong.method", failure.detail)
     }
 
     @Test fun missingCommandIsAnInvalidRequest() {
         val response = requireNotNull(ShuttleProvider().call(Ping.id, null, null))
-        val error = runCatching { BridgeWire.decode(Ping, response) }.exceptionOrNull()
+        val failure = (BridgeWire.decode(Ping, response) as ShuttleOutcome.Failed).failure
 
-        assertTrue(error is BridgeExecutionException)
-        assertEquals(BridgeErrorCategory.InvalidRequest, (error as BridgeExecutionException).bridgeError.category)
+        assertEquals(FailureReason.InvalidRequest, failure.reason)
+    }
+
+    @Test fun servedFailureRoundTripsReasonOperationAndDetail() {
+        val response = roundTripBundleWithoutClassLoader(
+            BridgeWire.failure(Failure(FailureReason.ProfileStorageUnwritable, "system_apps.apply_selection", "commit=false")),
+        )
+        val failure = (BridgeWire.decode(ApplySystemAppSelection(emptyList(), finish = null), response) as ShuttleOutcome.Failed).failure
+
+        assertEquals(FailureReason.ProfileStorageUnwritable, failure.reason)
+        assertEquals("system_apps.apply_selection", failure.operation)
+        assertEquals("commit=false", failure.detail)
     }
 
     @Test fun requiredResultsFailClosedWhenMissing() {
         listOf<BridgeCommand<*>>(
-            SetPackagesSuspended(emptyList(), true),
             SetPackagesFrozen(emptyList(), true),
             EnsureAppFreeToLaunch("pkg"),
+            AwaitLaunchRelay("0123456789abcdef0123456789abcdef"),
         ).forEach { command ->
             assertTrue(runCatching { command.decodeResult(Bundle()) }.exceptionOrNull() is IllegalArgumentException)
         }
@@ -242,5 +239,9 @@ class BridgeCommandParcelTest {
         sourceDir = "/base.apk",
         publicSourceDir = "/base.apk",
         splitSourceDirs = listOf("/split.apk"),
+        launcherEntry = null,
+        policyHidden = null,
+        entryAction = null,
+        policyEnabled = null,
     )
 }

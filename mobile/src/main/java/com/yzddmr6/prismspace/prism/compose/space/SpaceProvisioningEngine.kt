@@ -2,33 +2,37 @@ package com.yzddmr6.prismspace.prism.compose.space
 
 import android.content.Context
 import android.content.pm.LauncherApps
-import android.os.SystemClock
 import com.yzddmr6.prismspace.analytics.DiagnosticLog
+import com.yzddmr6.prismspace.bridge.Bridge
+import com.yzddmr6.prismspace.bridge.BridgeTargets
+import com.yzddmr6.prismspace.bridge.QueryProfileProvisioningFacts
+import com.yzddmr6.prismspace.shuttle.ShuttleOutcome
+import com.yzddmr6.prismspace.failure.Failure
+import com.yzddmr6.prismspace.failure.FailureReason
+import com.yzddmr6.prismspace.failure.failureDetail
 import com.yzddmr6.prismspace.util.DeviceAdmins
 import com.yzddmr6.prismspace.util.Hacks
 import com.yzddmr6.prismspace.util.Modules
 import com.yzddmr6.prismspace.util.UserHandles
 import com.yzddmr6.prismspace.util.Users
 import com.yzddmr6.prismspace.prism.compose.nav.SystemAppPickerPrompt
+import com.yzddmr6.prismspace.util.Users.Companion.toId
 import com.yzddmr6.prismspace.prism.service.ProfileEntryLauncher
 import com.yzddmr6.prismspace.settings.PrismSettingsActivity
 import com.yzddmr6.prismspace.space.SpaceState
 import com.yzddmr6.prismspace.space.SpaceStateClassifier
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.io.File
 
-/** Privileged-transport-gated create/delete of PrismSpace-managed profile spaces. PUBLIC APIs only;
+/** Privileged create/delete of PrismSpace-managed profile spaces. PUBLIC APIs only;
  *  pure parsing/decisions delegated to SpaceProvisioningParsers. Activity-free.
- *  The command transaction is transport-agnostic; only the shell channel differs (Shizuku or su). */
+ *  The command transaction is transport-agnostic; the caller passes the shell it resolved through
+ *  [PrivilegedExecutor], so exactly one channel is used per operation and none is chosen here. */
 object SpaceProvisioningEngine {
 
     private const val DEFAULT_MAX_USERS_SETPROP = 10  // historical fw.max_users AOSP default; used only when the real cap is Unknown
-
-    /** Resolves exactly one transport per operation; never falls back mid-transaction. */
-    private fun resolveShell(context: Context): PrivilegedShell? = resolvePrivilegedShell(context)
 
     private fun maxUsersProperty(): String? =
         (Hacks.SystemProperties_get.invoke(MAX_USERS_PROPERTY).statically() as? String)?.takeIf { it.isNotBlank() }
@@ -44,12 +48,13 @@ object SpaceProvisioningEngine {
     }
 
     fun probeMaxSpaces(): SpaceCapProbe =
-        computeCap(maxUsers(), Users.getProfilesManagedByPrism().size)
+        computeCap(maxUsers(), if (Users.hasProfile()) 1 else 0)
 
-    @JvmStatic fun createSpaceBlocking(context: Context): CreateSpaceResult =
-        runBlocking { createSpace(context) }
+    /** Worker-thread entry for the Java setup shell; never call on the main thread. */
+    @JvmStatic fun createSpaceBlocking(context: Context, shell: PrivilegedShell): CreateSpaceResult =
+        runBlocking { createSpace(context, shell) }
 
-    suspend fun createSpace(context: Context): CreateSpaceResult = withContext(Dispatchers.IO) {
+    suspend fun createSpace(context: Context, shell: PrivilegedShell): CreateSpaceResult = withContext(Dispatchers.IO) {
         val stateRepository = SpaceStateRepository(context)
         val preflight = stateRepository.preflightCreate()
             ?: return@withContext CreateSpaceResult.StateRefreshFailed
@@ -57,7 +62,6 @@ object SpaceProvisioningEngine {
             DiagnosticLog.w(TAG, "privileged create blocked by state=$preflight")
             return@withContext CreateSpaceResult.BlockedByState(preflight)
         }
-        val shell = resolveShell(context) ?: return@withContext CreateSpaceResult.RootUnavailable
         val probe = probeMaxSpaces()
         (probe as? SpaceCapProbe.Known)
             ?.takeIf { it.current >= it.max }
@@ -79,9 +83,8 @@ object SpaceProvisioningEngine {
         val output = try {
             runDetachedProvisioningTransaction(shell, command)
         } catch (e: RuntimeException) {
-            DiagnosticLog.e(TAG, "privileged provisioning shell failed transport=${shell.name}", e)
             SpaceProvisioningTracker.clear()
-            return@withContext CreateSpaceResult.Failed(e.message, analyticsPhase = 2)
+            return@withContext CreateSpaceResult.Failed(FailureReason.Unexpected, "transport=${shell.name} shell failed: " + e.failureDetail(), analyticsPhase = 2)
         }
         val create = parsePmCreateOutput(output)
         when (create) {
@@ -97,7 +100,7 @@ object SpaceProvisioningEngine {
             }
             is PmCreateOutcome.Failed -> {
                 SpaceProvisioningTracker.clear()
-                return@withContext CreateSpaceResult.Failed(create.reason, analyticsPhase = 1)
+                return@withContext CreateSpaceResult.Failed(FailureReason.ProvisioningRefusedBySystem, "transport=${shell.name} pm create: ${create.reason}", analyticsPhase = 1)
             }
             is PmCreateOutcome.Created -> Unit
         }
@@ -105,8 +108,7 @@ object SpaceProvisioningEngine {
         if (!provisioningCompleted(output, pid)) {
             SpaceProvisioningTracker.clear()
             val reason = provisioningFailure(output) ?: "provisioning transaction incomplete"
-            DiagnosticLog.w(TAG, "privileged create incomplete user=$pid transport=${shell.name} reason=$reason")
-            return@withContext CreateSpaceResult.Failed(reason, analyticsPhase = 2)
+            return@withContext CreateSpaceResult.Failed(FailureReason.SpaceIncomplete, "user=$pid transport=${shell.name} $reason", analyticsPhase = 2)
         }
         // The privileged path never runs the system provisioning flow, so no provisioning
         // broadcast is guaranteed (HyperOS 1 evidence). Drive profile-side convergence through
@@ -114,13 +116,21 @@ object SpaceProvisioningEngine {
         val pending = UserHandles.of(pid)
         ProfileEntryLauncher.startConvergence(context, pending)
         val la = context.getSystemService(Context.LAUNCHER_APPS_SERVICE) as LauncherApps
-        // Success is convergence, not "transaction exited 0": wait until the profile-side
-        // launcher entry is actually enabled (the marker definition itself). Package
-        // resolvability alone passed on a half-provisioned HyperOS 1 profile — never again.
-        if (!awaitProfileConvergence(la, pending)) {
+        // Success is convergence, not "transaction exited 0": wait until the profile itself says
+        // provisioning is complete. Neither package resolvability (passed on a half-provisioned
+        // HyperOS 1 profile) nor the marker (lit by the entry enabler as soon as we own the profile,
+        // seconds before convergence ends) is that fact.
+        val converged = awaitFact(
+            read = { provisioningConverged(context, la, pending) },
+            isSeen = { it },
+            capMs = SPACE_CONVERGENCE_CAP_MS,
+            pollMs = PROFILE_CONVERGENCE_POLL_MS,
+        )
+        if (converged is FactWait.NotYet) {
+            // Not converged yet is not "incomplete": the user exists and the profile side keeps going.
             SpaceProvisioningTracker.clear()
-            DiagnosticLog.w(TAG, "privileged create convergence timeout user=$pid transport=${shell.name}")
-            return@withContext CreateSpaceResult.ConvergenceTimeout(pid)
+            DiagnosticLog.w(TAG, "privileged create convergence pending user=$pid transport=${shell.name}")
+            return@withContext CreateSpaceResult.ConvergencePending(pid)
         }
         SpaceProvisioningTracker.markReturnedSuccess()
         // Fork change: the privileged path never reaches the setup wizard, which is the only
@@ -132,36 +142,59 @@ object SpaceProvisioningEngine {
         return@withContext CreateSpaceResult.Success(pid)
     }
 
-    private suspend fun awaitProfileConvergence(la: LauncherApps, profile: android.os.UserHandle): Boolean {
-        val deadline = SystemClock.elapsedRealtime() + PROFILE_CONVERGENCE_TIMEOUT_MS
-        while (SystemClock.elapsedRealtime() < deadline) {
-            val converged = runCatching {
-                la.getActivityList(Modules.MODULE_ENGINE, profile).orEmpty()
-                    .any { it.componentName.className == PrismSettingsActivity::class.java.name }
-            }.getOrDefault(false)
-            if (converged) return true
-            delay(PROFILE_CONVERGENCE_POLL_MS)
-        }
-        return false
+    /**
+     * The one completion criterion of a privileged creation: the profile's own provisioning-complete
+     * fact. The entry (marker) is only the precondition for asking — without it the bridge cannot
+     * reach the profile. Null (unknown) and false are "not yet", never success.
+     */
+    private fun provisioningConverged(context: Context, la: LauncherApps, profile: android.os.UserHandle): Boolean? {
+        val entryEnabled = runCatching {
+            la.getActivityList(Modules.MODULE_ENGINE, profile).orEmpty()
+                .any { it.componentName.className == PrismSettingsActivity::class.java.name }
+        }.getOrNull() ?: return null
+        if (!entryEnabled) return false
+        return provisioningCompleteFact(context, profile)
     }
 
-    suspend fun deleteSpace(context: Context, space: PrismSpace): DeleteSpaceResult = withContext(Dispatchers.IO) {
-        val shell = resolveShell(context) ?: return@withContext DeleteSpaceResult.RootUnavailable
-        val output = shell.run(buildVerifiedRootRemovalCommand(space.userId, Modules.MODULE_ENGINE))
-        if (rootRemovalOwnerMismatch(output)) {
-            DiagnosticLog.w(TAG, "privileged delete refused: owner mismatch user=${space.userId} transport=${shell.name}")
-            return@withContext DeleteSpaceResult.ManualRemovalRequired("PrismSpace is not profile owner")
+    /** The profile's own named fact (see `ProvisionProgress.provisioningComplete`); null when it cannot be asked. */
+    private fun provisioningCompleteFact(context: Context, profile: android.os.UserHandle): Boolean? {
+        val target = BridgeTargets.profileFresh(context, profile.toId()) ?: return null
+        return (Bridge.inProfile(context, target).execute(QueryProfileProvisioningFacts, timeoutMs = 1_500L) as? ShuttleOutcome.Value)
+            ?.value?.provisionComplete
+    }
+
+    /**
+     * The privileged route: one shell command verifies the deletable scope and only then removes
+     * [userId]; success is the user being gone from the main space's view ([visible]: it was in the
+     * public profile list) and from the full user list.
+     */
+    suspend fun deleteSpace(context: Context, userId: Int, visible: Boolean, shell: PrivilegedShell): RemovalRun = withContext(Dispatchers.IO) {
+        val output = shell.run(buildVerifiedRootRemovalCommand(userId, Users.currentId(), Modules.MODULE_ENGINE))
+        rootRemovalRefusal(output)?.let { refusal ->
+            DiagnosticLog.w(TAG, "privileged delete refused user=$userId transport=${shell.name} reason=$refusal")
+            return@withContext RemovalRun.NotSent(
+                Failure(FailureReason.DeleteNeedsSystemSettings, DELETE_OPERATION, "route=privileged transport=${shell.name} refused=$refusal", userId),
+            )
         }
-        when (val r = parsePmRemoveOutput(output)) {
-            PmRemoveOutcome.Removed -> {
-                SpaceStateRepository(context).refresh("privileged_delete_success")
-                DiagnosticLog.i(TAG, "privileged delete success user=${space.userId} transport=${shell.name}")
-                DeleteSpaceResult.Success
+        val removal = parsePmRemoveOutput(output)
+        // A refusal printed by pm is final; without output (transport) the effect is unknown and checked.
+        val refusedByPm = removal is PmRemoveOutcome.Failed && removal.reason != null
+        val gone = !refusedByPm && SpaceDeletionCoordinator.awaitProfileRemoval(context, userId, requireListed = !visible) {
+            // The full listing that also says "being removed" (dumpsys user prints <removing>).
+            parseDumpsysUsers(shell.run("dumpsys user")).takeIf { it.isNotEmpty() }?.let { users ->
+                val user = users.firstOrNull { it.userId == userId }
+                when { user == null -> RemovalFact.Gone; user.removing -> RemovalFact.Removing; else -> RemovalFact.Listed }
             }
-            is PmRemoveOutcome.Failed -> {
-                DiagnosticLog.w(TAG, "privileged delete failed user=${space.userId} transport=${shell.name} reason=${r.reason}")
-                DeleteSpaceResult.Failed(r.reason)
-            }
+        }
+        SpaceStateRepository(context).refresh("privileged_delete")
+        when {
+            gone -> RemovalRun.Removed.also { DiagnosticLog.i(TAG, "privileged delete success user=$userId transport=${shell.name}") }
+            removal is PmRemoveOutcome.Failed -> RemovalRun.SentFailed(
+                Failure(FailureReason.DeleteNeedsSystemSettings, DELETE_OPERATION, "route=privileged transport=${shell.name} pm remove: ${removal.reason}", userId),
+            )
+            else -> RemovalRun.SentFailed(
+                Failure(FailureReason.DeleteNeedsSystemSettings, DELETE_OPERATION, "route=privileged transport=${shell.name} removal not confirmed", userId),
+            )
         }
     }
 
@@ -170,6 +203,9 @@ object SpaceProvisioningEngine {
      * /data/local/tmp because a shell-uid transaction cannot write the app-private
      * directory (0700), while every transport can write there and the app can read
      * it back; removal goes through the transport since the file is not ours.
+     * Past its cap the transaction is ours to stop (design D6): the whole process group
+     * (setsid made the pid its leader) gets TERM, whose trap rolls the half-created user back
+     * and restores `fw.max_users`; the verdict waits for that rollback to be written.
      */
     private suspend fun runDetachedProvisioningTransaction(shell: PrivilegedShell, command: String): List<String>? {
         val outputFile = File(ROOT_TRANSACTION_OUTPUT_PATH)
@@ -180,27 +216,32 @@ object SpaceProvisioningEngine {
             ?.mapNotNull(String::toLongOrNull)
             ?.lastOrNull()
             ?: return null
-        val deadline = SystemClock.elapsedRealtime() + ROOT_TRANSACTION_TIMEOUT_MS
-        var lines = emptyList<String>()
-        while (SystemClock.elapsedRealtime() < deadline) {
-            lines = runCatching { outputFile.readLines() }.getOrDefault(emptyList())
-            if (provisioningTransactionFinished(lines)) {
-                shell.run("rm -f ${shellQuote(outputFile.absolutePath)}")
-                return lines
-            }
-            delay(ROOT_TRANSACTION_POLL_MS)
+        val output = { runCatching { outputFile.readLines() }.getOrDefault(emptyList()) }
+        val ended = awaitFact(read = output, isSeen = ::provisioningTransactionFinished,
+            capMs = ROOT_TRANSACTION_TIMEOUT_MS, pollMs = ROOT_TRANSACTION_POLL_MS)
+        if (ended is FactWait.Seen) {
+            shell.run("rm -f ${shellQuote(outputFile.absolutePath)}")
+            return ended.fact
         }
-        shell.run("kill -TERM $pid")
-        delay(ROOT_TRANSACTION_POLL_MS)
-        lines = runCatching { outputFile.readLines() }.getOrDefault(lines)
+        shell.run(stopTransactionGroupCommand(pid))
+        val rolledBack = awaitFact(read = output, isSeen = ::provisioningTransactionFinished,
+            capMs = ROOT_ROLLBACK_CAP_MS, pollMs = ROOT_TRANSACTION_POLL_MS)
         shell.run("rm -f ${shellQuote(outputFile.absolutePath)}")
-        return lines + "PRISM_PROVISION_FAILED stage=timeout"
+        DiagnosticLog.w(TAG, "privileged create transaction stopped after cap pid=$pid " +
+            "rollback=${if (rolledBack is FactWait.Seen) "observed" else "not_observed"}")
+        return when (rolledBack) {
+            is FactWait.Seen -> rolledBack.fact
+            is FactWait.NotYet -> rolledBack.last.orEmpty() + "PRISM_PROVISION_FAILED stage=timeout rollback=not_observed"
+        }
     }
 
     private const val TAG = "Prism.SpaceProvision"
+    const val DELETE_OPERATION = "space.delete"
+    const val CREATE_OPERATION = "space.create"
     private const val ROOT_TRANSACTION_OUTPUT_PATH = "/data/local/tmp/prism-provisioning-transaction.log"
     private const val ROOT_TRANSACTION_TIMEOUT_MS = 120_000L
+    /** The TERM trap's rollback is one `pm remove-user` plus a setprop. */
+    private const val ROOT_ROLLBACK_CAP_MS = 30_000L
     private const val ROOT_TRANSACTION_POLL_MS = 200L
-    private const val PROFILE_CONVERGENCE_TIMEOUT_MS = 45_000L
     private const val PROFILE_CONVERGENCE_POLL_MS = 500L
 }

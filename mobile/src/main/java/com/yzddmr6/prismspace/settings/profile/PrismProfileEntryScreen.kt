@@ -2,7 +2,13 @@ package com.yzddmr6.prismspace.settings.profile
 
 import android.content.Context
 import android.os.Build
-import android.widget.Toast
+import com.yzddmr6.prismspace.failure.Failure
+import com.yzddmr6.prismspace.failure.FailureReason
+import com.yzddmr6.prismspace.prism.compose.vm.prismResolver
+import com.yzddmr6.prismspace.prism.failure.ActivityFailureHost
+import com.yzddmr6.prismspace.prism.failure.FailureCenter
+import com.yzddmr6.prismspace.prism.failure.codeLine
+import com.yzddmr6.prismspace.prism.failure.presentFailure
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -28,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import com.yzddmr6.prismspace.mobile.R
 import com.yzddmr6.prismspace.prism.compose.component.ActionRow
 import com.yzddmr6.prismspace.prism.compose.component.GroupCard
+import com.yzddmr6.prismspace.prism.compose.component.NotificationStatusRow
 import com.yzddmr6.prismspace.prism.compose.component.PrismIcons
 import com.yzddmr6.prismspace.prism.compose.component.PrismLevel
 import com.yzddmr6.prismspace.prism.compose.component.PrismTextButton
@@ -50,7 +57,7 @@ import com.yzddmr6.prismspace.util.DevicePolicies
  *
  * Constraints:
  *  - This Activity runs in managed profile (user 12+), CANNOT access @OwnerUser APIs
- *    (Users.getProfilesManagedByPrism, SpaceRepository.dualSpaces, etc.)
+ *    (Users.getLeftoverProfiles, SpaceRepository.dualSpace, etc.)
  *  - PackageManager.getInstalledApplications only sees this profile's apps, not user 0
  *  - DevicePolicies(context).isProfileOwner is the profile-local DPM check (safe)
  *  - Versions/Build are device-level, identical across users
@@ -89,11 +96,18 @@ fun PrismProfileEntryScreen() {
     }
     DisposableEffect(transfersLifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) reloadTransfers()
+            if (event == Lifecycle.Event.ON_RESUME) {
+                reloadTransfers()
+                // Back from the "install unknown apps" page: the waiting install continues by itself.
+                ProfileApkInstaller.onEntryResumed(context)
+            }
         }
         transfersLifecycleOwner.lifecycle.addObserver(observer)
         onDispose { transfersLifecycleOwner.lifecycle.removeObserver(observer) }
     }
+    val installing by ProfileApkInstaller.busy.collectAsState()
+    val installedLabel by ProfileApkInstaller.lastInstalled.collectAsState()
+    LaunchedEffect(installedLabel) { if (installedLabel != null) reloadTransfers() }
     val sheet by transferVm.state.collectAsState()
     val showingResult = sheet is TransferSheetState.Result
     LaunchedEffect(showingResult) { if (showingResult) reloadTransfers() }
@@ -106,6 +120,8 @@ fun PrismProfileEntryScreen() {
                 TopAppBar(title = { Text(stringResource(R.string.lz_pf_entry_topbar)) },
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background))
             },
+            // The dual space's failure carrier: same presenter as the main space, persistent until closed.
+            bottomBar = { ActivityFailureHost() },
         ) { padding ->
             Column(
                 modifier = Modifier
@@ -142,6 +158,7 @@ fun PrismProfileEntryScreen() {
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             style = MaterialTheme.typography.bodyMedium)
                     }
+                    installedLabel?.let { label -> InstalledCard(label) }
                     if (pending.isNotEmpty()) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
@@ -152,18 +169,23 @@ fun PrismProfileEntryScreen() {
                             GroupCard {
                                 pending.forEach { item ->
                                     val pkg = item.packageName!!
+                                    // While its session is written and confirmed, the entry is busy: a second
+                                    // tap would never replace the running session.
+                                    val busy = pkg in installing
                                     ActionRow(
                                         title = item.displayName,
                                         summary = stringResource(R.string.lz_pf_entry_pending_ready),
                                         leadingIcon = PrismIcons.File,
                                         trailing = {
-                                            Button(onClick = {
+                                            Button(enabled = !busy, onClick = {
                                                 ProfileApkInstaller.install(context, pkg, item.displayName)
                                             }) {
-                                                Text(stringResource(R.string.lz_pf_install))
+                                                if (busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                                Text(stringResource(if (busy) R.string.lz_pf_install_busy else R.string.lz_pf_install),
+                                                    modifier = if (busy) Modifier.padding(start = 8.dp) else Modifier)
                                             }
                                         },
-                                        onClick = { ProfileApkInstaller.install(context, pkg, item.displayName) },
+                                        onClick = { if (!busy) ProfileApkInstaller.install(context, pkg, item.displayName) },
                                     )
                                 }
                             }
@@ -171,6 +193,8 @@ fun PrismProfileEntryScreen() {
                     }
 
                     GroupCard {
+                        // Shown only while notifications are off; asks only when tapped.
+                        NotificationStatusRow()
                         ActionRow(
                             title = stringResource(R.string.lz_xfer_send_to_main),
                             summary = stringResource(R.string.lz_shell_profile_pick_files),
@@ -179,7 +203,11 @@ fun PrismProfileEntryScreen() {
                                 if (prepareSystemFilePickerUsable(context)) {
                                     sendFiles.launch(arrayOf("*/*"))
                                 } else {
-                                    Toast.makeText(context, R.string.lz_xfer_picker_unavailable, Toast.LENGTH_LONG).show()
+                                    FailureCenter.report(
+                                        context,
+                                        Failure(FailureReason.ExternalAppUnavailable, "xfer.open_picker", "system picker not usable"),
+                                        subject = context.getString(R.string.lz_xfer_subject_file_picker),
+                                    )
                                 }
                             },
                         )
@@ -194,6 +222,7 @@ fun PrismProfileEntryScreen() {
                     TransferHistoryList(
                         records = transfers,
                         currentIsParent = false,
+                        installFactsVersion = installedLabel,
                         onClear = {
                             scope.launch {
                                 withContext(Dispatchers.IO) { TransferLedger.clear(context) }
@@ -212,17 +241,13 @@ fun PrismProfileEntryScreen() {
                     )
                 }
 
+                ProfileSpaceLifecycleSection(state.isProfileOwner)
+
                 Spacer(Modifier.height(4.dp))
 
-                // Secondary profile guidance and build/device context.
+                // Build/device context. The way back to the main space is said once, by the space
+                // section above (and by the install-done card right after an install), not again here.
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (state.isProfileOwner) {
-                        Text(
-                            text = stringResource(R.string.lz_pf_entry_back_hint),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
                     Text(
                         text = "PrismSpace v${state.versionName} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · ${Build.MANUFACTURER} ${Build.MODEL}",
                         style = MaterialTheme.typography.bodySmall,
@@ -240,60 +265,22 @@ fun PrismProfileEntryScreen() {
         }
 
         TransferSheetHost(transferVm, onClosed = { reloadTransfers() })
-
-        // The session result is classified, not guessed: a refusal by the ROM's own installer and a
-        // real user cancel arrive with the same code, so only a refusal gets a way out offered here.
-        ProfileInstallOutcomeDialog()
     }
 }
 
+/**
+ * A verified install: says so, and says how to get back to the main space. There is no in-app jump:
+ * the one cross-space route is the profile owner's intent forwarder, and it carries no "open the main space".
+ */
 @Composable
-private fun ProfileInstallOutcomeDialog() {
-    val context = LocalContext.current
-    val outcome by ProfileApkInstaller.lastOutcome.collectAsState()
-    val reportHint = stringResource(R.string.lz_pf_install_report_hint)
-    val howToReport: @Composable () -> Unit = {
-        TextButton(onClick = { Toast.makeText(context, reportHint, Toast.LENGTH_LONG).show() }) {
-            Text(stringResource(R.string.lz_pf_install_refused_how_to_report))
+private fun InstalledCard(label: String) {
+    Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp)) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(stringResource(R.string.lz_pf_install_done_title, label), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Text(stringResource(R.string.lz_pf_install_success), style = MaterialTheme.typography.bodyMedium)
+            Text(stringResource(R.string.lz_pf_entry_back_hint), style = MaterialTheme.typography.bodySmall)
+            TextButton(onClick = { ProfileApkInstaller.consumeInstalled() }) { Text(stringResource(R.string.fail_dismiss)) }
         }
-    }
-    when (val current = outcome) {
-        is ProfileInstallOutcome.Refused -> AlertDialog(
-            onDismissRequest = { ProfileApkInstaller.consumeOutcome() },
-            title = { Text(stringResource(R.string.lz_pf_install_refused_title)) },
-            text = {
-                val body = stringResource(R.string.lz_pf_install_refused_body, current.installerLabel ?: "?")
-                // A split suite cannot be installed by a file manager at all — say so instead of
-                // offering a button that would fail.
-                Text(if (current.singleApk) body else body + "\n\n" + stringResource(R.string.lz_pf_install_refused_split))
-            },
-            confirmButton = {
-                if (current.singleApk) {
-                    TextButton(onClick = {
-                        ProfileApkInstaller.consumeOutcome()
-                        ProfileApkInstaller.openRefusedWithSystemInstaller(context)
-                    }) { Text(stringResource(R.string.lz_pf_install_open_with_system)) }
-                } else {
-                    TextButton(onClick = { ProfileApkInstaller.consumeOutcome() }) {
-                        Text(stringResource(android.R.string.ok))
-                    }
-                }
-            },
-            dismissButton = howToReport,
-        )
-        is ProfileInstallOutcome.Failed -> AlertDialog(
-            onDismissRequest = { ProfileApkInstaller.consumeOutcome() },
-            title = { Text(stringResource(R.string.lz_pf_install_failed_title)) },
-            // Full system message, untruncated: it is the only evidence the user can forward.
-            text = { Text(current.message) },
-            confirmButton = {
-                TextButton(onClick = { ProfileApkInstaller.consumeOutcome() }) {
-                    Text(stringResource(android.R.string.ok))
-                }
-            },
-            dismissButton = howToReport,
-        )
-        else -> Unit
     }
 }
 

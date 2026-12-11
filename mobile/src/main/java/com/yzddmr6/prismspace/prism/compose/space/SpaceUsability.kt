@@ -1,28 +1,12 @@
 package com.yzddmr6.prismspace.prism.compose.space
 
+import com.yzddmr6.prismspace.space.SpaceBridgeCause
 import com.yzddmr6.prismspace.space.SpaceState
 
 /** Single source of truth for whether the dual space is usable RIGHT NOW
  *  (CE-unlock-aware — not just profile-owner/running). */
-enum class SpaceUsability { NotProvisioned, Suspended, LockedNeedsUnlock, BridgeNotReady, Unknown, Usable }
-
-/** Pure, unit-tested. Precedence: NotProvisioned > Suspended(not running) >
- *  Suspended(quiet mode) > LockedNeedsUnlock(running but CE-locked) > BridgeNotReady/Unknown > Usable. */
-fun spaceUsability(
-    provisioned: Boolean,
-    running: Boolean,
-    unlocked: Boolean,
-    bridgeReady: Boolean? = true,
-    quietMode: Boolean = false,
-): SpaceUsability =
-    when {
-        !provisioned -> SpaceUsability.NotProvisioned
-        !running || quietMode -> SpaceUsability.Suspended
-        !unlocked    -> SpaceUsability.LockedNeedsUnlock
-        bridgeReady == null -> SpaceUsability.Unknown
-        !bridgeReady -> SpaceUsability.BridgeNotReady
-        else         -> SpaceUsability.Usable
-    }
+/** [Incomplete]: our space exists but provisioning has not finished (its way out is "continue creating"). */
+enum class SpaceUsability { NotProvisioned, Suspended, LockedNeedsUnlock, BridgeNotReady, Incomplete, Unknown, Usable }
 
 /** Maps the process-wide classified snapshot to action availability without sampling a second,
  * independently expiring set of Android/bridge facts. */
@@ -36,7 +20,10 @@ fun spaceUsabilityFromState(state: SpaceState?, userId: Int): SpaceUsability {
         SpaceState.NoProfile, is SpaceState.OrphanProfile, is SpaceState.ForeignProfile ->
             SpaceUsability.NotProvisioned
         is SpaceState.Provisioning -> SpaceUsability.Unknown
-        is SpaceState.HalfProvisioned, is SpaceState.BridgeDown -> SpaceUsability.BridgeNotReady
+        // A connection nobody has an answer about yet (the first probe got none) is not a broken one.
+        is SpaceState.BridgeDown -> if (state.cause == SpaceBridgeCause.NotChecked) SpaceUsability.Unknown else SpaceUsability.BridgeNotReady
+        // Not "disconnected": the gate names the same reason and way out as the primary action.
+        is SpaceState.HalfProvisioned -> SpaceUsability.Incomplete
         is SpaceState.Locked -> SpaceUsability.LockedNeedsUnlock
         is SpaceState.Inactive -> SpaceUsability.Suspended
         is SpaceState.Healthy -> SpaceUsability.Usable

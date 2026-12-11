@@ -31,13 +31,15 @@ sealed interface RootReadiness {
     data class ReadyUntil(val expiresAtElapsedMs: Long) : RootReadiness
 }
 
+/** [shizukuReady] is definite: a failing local Shizuku binder check means it cannot be used now.
+ *  [rootReadiness] is three-valued; consumers must not collapse its Unknown into "unavailable". */
 data class RuntimeCapabilitySnapshot(
     val preferredMode: PrismMode,
     val shizukuReady: Boolean,
     val rootReadiness: RootReadiness,
-) {
-    val rootReady: Boolean get() = rootReadiness is RootReadiness.ReadyUntil
-}
+    /** Time left until a [RootReadiness.ReadyUntil] lapses into Unknown; null when nothing lapses. */
+    val rootReadinessLapsesInMs: Long? = null,
+)
 
 /**
  * Persistence seam for the selected mode. Kept as an interface so tests and
@@ -94,6 +96,7 @@ class DefaultCapabilityRepository(
             preferredMode = _selectedMode.value,
             shizukuReady = !shizukuInvalidated && runCatching(shizukuAuthorized).getOrDefault(false),
             rootReadiness = root,
+            rootReadinessLapsesInMs = (root as? RootReadiness.ReadyUntil)?.let { it.expiresAtElapsedMs - now },
         )
     }
 

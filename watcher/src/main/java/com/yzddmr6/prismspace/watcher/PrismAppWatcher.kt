@@ -22,7 +22,11 @@ import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
 import com.yzddmr6.prismspace.util.Apps
-import com.yzddmr6.prismspace.api.Api
+import com.yzddmr6.prismspace.util.Toasts
+import com.yzddmr6.prismspace.failure.Failure
+import com.yzddmr6.prismspace.failure.FailureReason
+import com.yzddmr6.prismspace.failure.record
+import com.yzddmr6.prismspace.engine.PrismManager
 import com.yzddmr6.prismspace.notification.NotificationIds
 import com.yzddmr6.prismspace.notification.post
 import com.yzddmr6.prismspace.util.DPM
@@ -66,9 +70,24 @@ import java.util.*
 	}
 
 	private fun refreeze(context: Context, pkg: String, watching_permissions: List<String>?) {
-		if (mCallerId == null) mCallerId = PendingIntent.getBroadcast(context, 0, Intent(), FLAG_UPDATE_CURRENT or FLAG_IMMUTABLE)
-		context.sendBroadcast(Intent(Api.latest.ACTION_FREEZE, Uri.fromParts("package", pkg, null))
-				.putExtra(Api.latest.EXTRA_CALLER_ID, mCallerId).setPackage(context.packageName))
+		// The freeze used to be a broadcast to the engine's own API receiver, which ran only after this method had
+		// returned. Keep that order in-process: permission checks while the app is still visible, freeze last.
+		try { notifyGrantedPermissions(context, pkg, watching_permissions) }
+		finally { freeze(context, pkg) }
+	}
+
+	/** In-process equivalent of the removed ACTION_FREEZE handler for a single package. The tap gets its
+	 *  result: the notification goes away once the clone is frozen; otherwise a toast says it is not. */
+	private fun freeze(context: Context, pkg: String) {
+		val result = try { if (PrismManager.ensureAppHiddenState(context, pkg, true)) null else "Failed: $pkg" }
+		catch (e: RuntimeException) { "Internal exception: $e" }     // PrismSpace might have been deactivated or not set up yet.
+		Log.i(TAG, "Refreeze $pkg result: ${result ?: "Success"}")
+		if (result == null) return NotificationIds.PrismAppWatcher.cancel(context, pkg)
+		Failure(FailureReason.FreezeRejectedBySystem, "watcher.refreeze", result).record()
+		Toasts.showLong(context, context.getString(R.string.toast_refreeze_failed, Apps.of(context).getAppName(pkg)))
+	}
+
+	private fun notifyGrantedPermissions(context: Context, pkg: String, watching_permissions: List<String>?) {
 		if (watching_permissions == null) return
 		val pm = context.packageManager
 		val grantedPermissions = watching_permissions.filter { pm.checkPermission(it, pkg) == PERMISSION_GRANTED }.toTypedArray()
@@ -88,8 +107,6 @@ import java.util.*
 					makePendingIntent(context, ACTION_REVOKE_PERMISSION, pkg, granted_permission)).build()) }}
 		catch (_: PackageManager.NameNotFoundException) {}  // Should never happen
 	}
-
-	private var mCallerId: PendingIntent? = null
 
 	/** This provider tracks all freezing and unfreezing events triggered by other modules within the default process of PrismSpace  */
 	class AppStateTracker : PseudoContentProvider() {
@@ -141,7 +158,8 @@ import java.util.*
 
 		private fun Notification.Builder.buildShared(context: Context, pkg: String, @ColorRes color: Int) {
 			val shortcutId = "launch:$pkg"
-			setOngoing(true).setColor(context.getColor(color)).setVisibility(Notification.VISIBILITY_PUBLIC)
+			// Not ongoing: a reminder the user may swipe away, not a running state of PrismSpace.
+			setOngoing(false).setColor(context.getColor(color)).setVisibility(Notification.VISIBILITY_PUBLIC)
 					.setSmallIcon(com.yzddmr6.prismspace.shared.R.drawable.ic_landscape_black_24dp)
 					.setGroup(GROUP).setCategory(Notification.CATEGORY_STATUS).setShortcutId(shortcutId)
 			if (SDK_INT >= Q) setLocusId(LocusId(shortcutId))
