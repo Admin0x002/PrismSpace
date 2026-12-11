@@ -1,15 +1,19 @@
 package com.yzddmr6.prismspace.setup.compose
 
+import com.yzddmr6.prismspace.failure.Failure
+import com.yzddmr6.prismspace.failure.FailureReason
+import com.yzddmr6.prismspace.failure.failureDetail
+import com.yzddmr6.prismspace.prism.failure.FailureDialog
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
-import android.os.SystemClock
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
 import androidx.annotation.StringRes
 import androidx.lifecycle.lifecycleScope
 import com.yzddmr6.prismspace.prism.compose.nav.SystemAppPickerPrompt
+import com.yzddmr6.prismspace.prism.compose.nav.whenResumed
 import com.yzddmr6.prismspace.MainActivity
 import com.yzddmr6.prismspace.analytics.DiagnosticLog
 import com.yzddmr6.prismspace.help.PrismHelp
@@ -17,6 +21,11 @@ import com.yzddmr6.prismspace.mobile.R
 import com.yzddmr6.prismspace.setup.PrismSetup
 import com.yzddmr6.prismspace.setup.SetupViewModel
 import com.yzddmr6.prismspace.util.Activities
+import com.yzddmr6.prismspace.prism.compose.space.ChannelSource
+import com.yzddmr6.prismspace.prism.compose.space.CreateSpaceResult
+import com.yzddmr6.prismspace.prism.compose.space.PrivilegedExecutorProvider
+import com.yzddmr6.prismspace.prism.compose.space.PrivilegedResolution
+import com.yzddmr6.prismspace.prism.compose.space.PrivilegedTransport
 import com.yzddmr6.prismspace.prism.compose.space.SpaceProvisioningTracker
 import com.yzddmr6.prismspace.prism.compose.space.SpaceStateRepository
 import com.yzddmr6.prismspace.space.HandoffEvidence
@@ -63,11 +72,14 @@ class SetupController(
                 // Nothing of ours exists — including the case where only a foreign profile
                 // (MIUI XSpace, a vendor clone user, another DPC) is present. Setup may proceed.
                 SpaceStateClassifier.ownProfileAbsent(preflight) -> Unit
+                // A space or a leftover already exists: PrismSpace's space section is where it is
+                // repaired or cleaned up, so that is the first way out offered.
                 preflight is SpaceState.OrphanProfile -> {
                     stateVm.setUiState(SetupUiState.Error(
                         messageRes = R.string.setup_error_orphan_profile,
                         messageParams = null,
-                        extraActionRes = R.string.button_setup_help,
+                        extraActionRes = R.string.button_return_to_prismspace,
+                        secondaryActionRes = R.string.button_setup_help,
                     ))
                     return@launch
                 }
@@ -75,7 +87,8 @@ class SetupController(
                     stateVm.setUiState(SetupUiState.Error(
                         messageRes = R.string.setup_error_existing_space_state,
                         messageParams = null,
-                        extraActionRes = R.string.button_setup_help,
+                        extraActionRes = R.string.button_return_to_prismspace,
+                        secondaryActionRes = R.string.button_setup_help,
                     ))
                     return@launch
                 }
@@ -98,9 +111,8 @@ class SetupController(
                 stateVm.incompleteSetupAcked = true
                 stateVm.setUiState(SetupUiState.Welcome)
             }
-            R.string.button_setup_space_privileged -> {
-                PrismSetup.requestPrivilegedSetup(Activities.findActivityFrom(activity))
-            }
+            R.string.button_setup_space_shizuku -> createWithPrivilege(PrivilegedTransport.SHIZUKU)
+            R.string.button_setup_space_root -> createWithPrivilege(PrivilegedTransport.SU)
             R.string.button_setup_try_provision_anyway -> {
                 // The pre-check is heuristic; the launch itself is the truthful capability
                 // test and its ActivityNotFoundException fallback re-shows an honest error.
@@ -108,10 +120,36 @@ class SetupController(
                 if (!stateVm.provisioningLaunched) launchManagedProvisioning(precheckRefused = true)
             }
             R.string.button_return_to_prismspace -> {
-                activity.startActivity(Intent(activity, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
+                // Land on the Settings space section, where the existing space is handled: the shell
+                // asks for it in its own session (no shell may be alive here to hold a request).
+                com.yzddmr6.prismspace.prism.compose.nav.startShell(activity, openSettings = true)
                 activity.finish()
             }
             else -> Log.w(TAG, "Unhandled extra action: $extraActionRes")
+        }
+    }
+
+    /**
+     * Privileged creation through the channel the tapped button names. Resolving may raise the
+     * Shizuku permission dialog or the Root manager prompt — this explicit tap is that moment; a
+     * refusal is reported as such and never silently retried on the other channel.
+     */
+    private fun createWithPrivilege(transport: PrivilegedTransport) {
+        val host = Activities.findActivityFrom(activity) ?: return
+        val context = activity.applicationContext
+        activity.lifecycleScope.launch {
+            val start = startPrivilegedCreate(
+                preflight = { SpaceStateRepository(context).preflightCreate() },
+                resolve = { PrivilegedExecutorProvider.get(context).resolve(ChannelSource.Button(transport)) },
+            )
+            when (start) {
+                is PrivilegedCreateStart.Refused -> PrismSetup.showPrivilegedSetupRefused(host, start.result)
+                is PrivilegedCreateStart.Resolved -> when (val resolution = start.resolution) {
+                    is PrivilegedResolution.Ready -> PrismSetup.startPrivilegedSetup(host, resolution.shell)
+                    is PrivilegedResolution.Unavailable -> PrismSetup.showPrivilegedChannelUnavailable(host, resolution.reason)
+                    PrivilegedResolution.NotApplicable -> Unit   // unreachable: a button always names its channel
+                }
+            }
         }
     }
 
@@ -133,12 +171,8 @@ class SetupController(
                 com.yzddmr6.prismspace.prism.compose.vm.DiagnosticsExporter.launchShare(activity, subject, intent)
                 DiagnosticLog.i(TAG, "setup diagnostic export shared file=$fileName")
             } catch (e: Exception) {
-                DiagnosticLog.e(TAG, "setup diagnostic export failed", e)
-                android.widget.Toast.makeText(
-                    activity,
-                    activity.getString(R.string.lz_setvm_export_failed, e.message ?: e.javaClass.simpleName),
-                    android.widget.Toast.LENGTH_LONG,
-                ).show()
+                val host = Activities.findActivityFrom(activity) ?: return@launch
+                FailureDialog.show(host, Failure(FailureReason.DiagnosticsUnavailable, "diagnostics.export", e.failureDetail()))
             }
         }
     }
@@ -154,7 +188,7 @@ class SetupController(
     private fun launchManagedProvisioning(precheckRefused: Boolean = false) {
         val intent = SetupViewModel.buildManagedProfileProvisioningIntentPublic(activity)
         try {
-            stateVm.beginProvisioning(SystemClock.elapsedRealtime(), precheckRefused)
+            stateVm.beginProvisioning(precheckRefused)
             SpaceProvisioningTracker.markStarted()
             provisionLauncher.launch(intent)
         } catch (e: ActivityNotFoundException) {
@@ -178,19 +212,15 @@ class SetupController(
          * reference to a stale Controller — it dispatches directly into the retained VM.
          */
         @JvmStatic fun handleProvisionResult(activity: ComponentActivity, vm: SetupStateViewModel, resultCode: Int) {
-            // Read the timing before any suspending work: the gap between the system surface
-            // returning and our state refresh must not be counted as user interaction time.
-            val elapsedMs = vm.provisioningElapsed(SystemClock.elapsedRealtime())
             val precheckRefused = vm.provisioningPrecheckRefused
             activity.lifecycleScope.launch {
                 val repository = SpaceStateRepository(activity.applicationContext)
                 val refreshed = repository.refresh("setup_result:$resultCode")
                 val state = repository.currentState().takeIf { refreshed }
-                val verdict = setupHandoffVerdict(resultCode, state, elapsedMs, precheckRefused)
+                val verdict = setupHandoffVerdict(resultCode, state, precheckRefused)
                 DiagnosticLog.i(
                     TAG,
-                    "Managed provisioning result=$resultCode state=$state elapsedMs=$elapsedMs " +
-                        "precheckRefused=$precheckRefused verdict=$verdict",
+                    "Managed provisioning result=$resultCode state=$state precheckRefused=$precheckRefused verdict=$verdict",
                 )
                 when (setupCompletionAction(verdict)) {
                     SetupCompletionAction.Finish -> finishSuccessfulProvisioning(activity, vm, "activity_result")
@@ -207,7 +237,9 @@ class SetupController(
                         vm.setUiState(SetupUiState.Error(
                             messageRes = R.string.setup_solution_for_cancelled_provision,
                             messageParams = null,
-                            extraActionRes = R.string.button_setup_space_privileged,
+                            extraActionRes = null,
+                            privilegedCreate = true,
+                            titleRes = R.string.prism_setup_cancelled_title,
                         ))
                     }
                     SetupCompletionAction.WaitForHealth -> vm.setUiState(SetupUiState.Checking)
@@ -225,10 +257,13 @@ class SetupController(
             // Ask which system apps to bring in before Home; the profile-side status decides if it is still due.
             SystemAppPickerPrompt.markExpected(activity, userId = null)
             DiagnosticLog.i(TAG, "Managed provisioning healthy reason=$reason; opening main activity")
-            activity.startActivity(Intent(activity, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            })
-            activity.finish()
+            // After the provisioning wait: only while the setup screen is in front, else when the user is back (design D7).
+            whenResumed(activity, "setup_finished") {
+                activity.startActivity(Intent(activity, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                })
+                activity.finish()
+            }
             return true
         }
 
@@ -250,21 +285,18 @@ class SetupController(
 
 internal enum class SetupCompletionAction { Finish, ShowRefused, ShowCanceled, WaitForHealth }
 
-/** A human cannot read the system provisioning screen and back out faster than this. */
-internal const val SETUP_USER_INTERACTION_THRESHOLD_MS = 2_500L
-
 /**
  * Read the provisioning hand-off from evidence rather than from the result code alone.
  *
  * `RESULT_CANCELED` is what ManagedProvisioning returns both when the user backs out and when the
  * ROM itself refuses (a vendor clone user occupying the one managed-profile slot, a policy
- * restriction). Only the verified space facts, the pre-flight verdict and the elapsed time can
- * separate those, and none of them may be invented: unknown facts must stay pending.
+ * restriction). Only the verified space facts and the system's own pre-flight verdict separate
+ * those; how fast the code came back does not (V10), and unknown facts stay pending. A cancel
+ * neither can attribute is "the dual space was not created", naming no one.
  */
 internal fun setupHandoffVerdict(
     resultCode: Int,
     state: SpaceState?,
-    elapsedMs: Long?,
     precheckRefused: Boolean,
 ): HandoffVerdict = classifyHandoff(HandoffEvidence(
     codeSignalsCancel = resultCode == Activity.RESULT_CANCELED,
@@ -274,24 +306,21 @@ internal fun setupHandoffVerdict(
         SpaceStateClassifier.ownProfileAbsent(state) -> false    // verified: nothing of ours was created
         else -> null                                            // mid-provisioning states are not an answer yet
     },
-    elapsedMs = elapsedMs,
     precheckRefused = precheckRefused,
-    userInteractionThresholdMs = SETUP_USER_INTERACTION_THRESHOLD_MS,
 ))
 
 internal fun setupCompletionAction(verdict: HandoffVerdict): SetupCompletionAction = when (verdict) {
     HandoffVerdict.Succeeded -> SetupCompletionAction.Finish
     HandoffVerdict.SystemRefused -> SetupCompletionAction.ShowRefused
-    HandoffVerdict.UserCancelled -> SetupCompletionAction.ShowCanceled
+    HandoffVerdict.NotCompleted -> SetupCompletionAction.ShowCanceled
     HandoffVerdict.Pending -> SetupCompletionAction.WaitForHealth
 }
 
 internal fun setupCompletionAction(
     resultCode: Int,
     state: SpaceState?,
-    elapsedMs: Long?,
     precheckRefused: Boolean,
-): SetupCompletionAction = setupCompletionAction(setupHandoffVerdict(resultCode, state, elapsedMs, precheckRefused))
+): SetupCompletionAction = setupCompletionAction(setupHandoffVerdict(resultCode, state, precheckRefused))
 
 internal enum class SetupConvergenceAction { Finish, Wait, Recover }
 
@@ -300,6 +329,29 @@ internal fun setupConvergenceAction(snapshot: com.yzddmr6.prismspace.prism.compo
         SetupConvergenceAction.Finish
     remainingMs <= 0L -> SetupConvergenceAction.Recover
     else -> SetupConvergenceAction.Wait
+}
+
+/** Outcome of the step before the privileged create transaction. */
+internal sealed interface PrivilegedCreateStart {
+    /** The space-state precheck already refuses creation; no channel was resolved. */
+    data class Refused(val result: CreateSpaceResult) : PrivilegedCreateStart
+    data class Resolved(val resolution: PrivilegedResolution) : PrivilegedCreateStart
+}
+
+/**
+ * Cheap precondition first, prompt second: the button's channel is resolved (su / Shizuku prompt)
+ * only when the fresh space state still allows creating. The engine repeats its own checks inside
+ * the transaction; this only keeps a certain refusal from being preceded by an authorization prompt.
+ */
+internal suspend fun startPrivilegedCreate(
+    preflight: suspend () -> SpaceState?,
+    resolve: suspend () -> PrivilegedResolution,
+): PrivilegedCreateStart {
+    val state = preflight() ?: return PrivilegedCreateStart.Refused(CreateSpaceResult.StateRefreshFailed)
+    if (!SpaceStateClassifier.ownProfileAbsent(state)) {
+        return PrivilegedCreateStart.Refused(CreateSpaceResult.BlockedByState(state))
+    }
+    return PrivilegedCreateStart.Resolved(resolve())
 }
 
 /** Compose-friendly UI state derived from [SetupViewModel]. */
@@ -320,6 +372,10 @@ sealed interface SetupUiState {
         @StringRes val secondaryActionRes: Int? = null,
         /** Offer "try system setup anyway" — pre-check failures are heuristic, not proof. */
         val tryProvisionAnyway: Boolean = false,
+        /** Offer privileged creation as two buttons, each naming its channel. */
+        val privilegedCreate: Boolean = false,
+        /** A cancelled system wizard is the user's choice, not a failure: it gets its own title. */
+        @StringRes val titleRes: Int = R.string.prism_setup_error_title,
     ) : SetupUiState
 }
 
@@ -333,5 +389,6 @@ private fun SetupViewModel.toErrorState(): SetupUiState.Error {
         extraActionRes = action_extra.takeIf { it != 0 },
         secondaryActionRes = action_secondary.takeIf { it != 0 },
         tryProvisionAnyway = try_provision_anyway,
+        privilegedCreate = privileged_create,
     )
 }

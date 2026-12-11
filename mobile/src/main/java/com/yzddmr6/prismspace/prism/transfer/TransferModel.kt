@@ -1,6 +1,6 @@
 package com.yzddmr6.prismspace.prism.transfer
 
-import com.yzddmr6.prismspace.prism.service.FileTransferFailureReason
+import com.yzddmr6.prismspace.failure.Failure
 import com.yzddmr6.prismspace.prism.service.TransferDirection
 
 /**
@@ -96,27 +96,14 @@ sealed interface TransferOutcome {
         val relativePath: String? = null,
     ) : TransferOutcome
 
-    /** [reason] is always one of [userFailureClass]'s four classes. */
+    /** [failure] is the catalogue failure of this item; [failedSpace] is the side that failed (null: the connection). */
     data class Failed(
         override val transferId: String,
-        val reason: FileTransferFailureReason,
+        val failure: Failure,
         val failedSpace: SpaceRole?,
     ) : TransferOutcome
 
     data class Cancelled(override val transferId: String, val started: Boolean) : TransferOutcome
-}
-
-/** Collapses every failure reason into the four user-visible classes. */
-fun FileTransferFailureReason.userFailureClass(): FileTransferFailureReason = when (this) {
-    FileTransferFailureReason.SourceUnreadable -> FileTransferFailureReason.SourceUnreadable
-    FileTransferFailureReason.SpaceMissing,
-    FileTransferFailureReason.SpaceInactive,
-    FileTransferFailureReason.SpaceUnavailable -> FileTransferFailureReason.SpaceUnavailable
-    FileTransferFailureReason.BridgeNotReady,
-    FileTransferFailureReason.TimedOut -> FileTransferFailureReason.BridgeNotReady
-    FileTransferFailureReason.IOError,
-    FileTransferFailureReason.TargetWriteFailed,
-    FileTransferFailureReason.Cancelled -> FileTransferFailureReason.TargetWriteFailed
 }
 
 /** One ledger row. The owning user is implied by [role]: Received → this user; Sent → the paired space. */
@@ -146,6 +133,10 @@ data class TransferLedgerRecord(
     val hidden: Boolean = false,
     /** Icon hint. Derived from [mime] for new rows; kept from the legacy `isImage` field otherwise. */
     val isImage: Boolean = mime?.startsWith("image/", ignoreCase = true) == true,
+    /** Outgoing APK suites in the main space: the identity ([com.yzddmr6.prismspace.space.SpaceIdentity])
+     *  of the dual space they were sent to. Null = unknown (other rows, rows written before identities),
+     *  which never matches a space: no install is offered for it. */
+    val spaceSerial: Long? = null,
 )
 
 /** "label-package" for APK suites (e.g. Chrome-com.android.chrome); the file name otherwise. */

@@ -33,12 +33,16 @@ data class PolicyInputs(
     val defaultSet: Set<String>,
     /** Critical packages (PR-A invariant): always enabled, unhidden and unsuspended. */
     val criticalSet: Set<String>,
-    /** System input methods: never hidden or suspended by the policy, and never forced on. */
-    val exemptSet: Set<String>,
+    /** System input methods: never hidden or suspended by the policy, and never forced on. Null when
+     *  the input method list could not be read: then no package may be made unavailable this pass. */
+    val exemptSet: Set<String>?,
     val overrides: Map<String, SystemAppOverride>,
     val facts: List<PackageFact>,
     /** Packages that must stay unavailable in the space whatever the selection says. */
     val blockedSet: Set<String> = emptySet(),
+    /** Packages whose current state could not be read while seeding an existing space: never made
+     *  unavailable until a later pass can read them. */
+    val undecided: Set<String> = emptySet(),
 )
 
 data class TargetState(val enabled: Boolean, val hidden: Boolean, val suspended: Boolean) {
@@ -81,7 +85,12 @@ fun SystemAppTarget.state(): TargetState = when (this) {
  */
 object SystemAppPolicy {
 
-    /** Only packages the policy manages are returned; an absent package means "do not touch". */
+    /**
+     * Only packages the policy manages are returned; an absent package means "do not touch".
+     * An unavailable target is withheld (not returned) while an input it depends on is unknown
+     * ([PolicyInputs.exemptSet] null, or the package in [PolicyInputs.undecided]): hiding is the one
+     * destructive direction, so it is only ever taken on definite facts.
+     */
     fun evaluate(inputs: PolicyInputs): Map<String, TargetState> {
         val facts = inputs.facts.associateBy(PackageFact::pkg)
         val candidates = LinkedHashSet<String>().apply {
@@ -89,6 +98,7 @@ object SystemAppPolicy {
             addAll(inputs.blockedSet)
             addAll(inputs.overrides.keys)
             addAll(inputs.defaultSet)
+            addAll(inputs.undecided)
             addAll(facts.keys)
         }
         val result = LinkedHashMap<String, TargetState>()
@@ -114,13 +124,14 @@ object SystemAppPolicy {
                     installed -> choice.target()
                     else -> null
                 }
-                pkg in inputs.exemptSet -> null                                                         // R4
+                inputs.exemptSet?.contains(pkg) == true -> null                                         // R4
                 pkg in inputs.defaultSet -> TargetState.AVAILABLE                                       // R6
                 fact != null && fact.isSystem && fact.hasLauncherEntry && fact.installed ->            // R7
                     TargetState.UNAVAILABLE
                 else -> null                                                                            // R8
             }
-            if (target != null) result[pkg] = target
+            val withheld = target == TargetState.UNAVAILABLE && (inputs.exemptSet == null || pkg in inputs.undecided)
+            if (target != null && !withheld) result[pkg] = target
         }
         return result
     }

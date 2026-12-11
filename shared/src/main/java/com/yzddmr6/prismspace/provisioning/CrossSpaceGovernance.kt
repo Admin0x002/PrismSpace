@@ -24,8 +24,6 @@ object CrossSpaceGovernance {
         BlockClipboard(UserManager.DISALLOW_CROSS_PROFILE_COPY_PASTE, defaultOn = true),
         /** Only PrismSpace and the system installer may bring APKs into the space. */
         BlockUnknownInstall(UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES, defaultOn = true),
-        /** No USB file transfer or debugging of the space's data. */
-        BlockUsbTransfer(UserManager.DISALLOW_USB_FILE_TRANSFER, defaultOn = true),
         /** No debugging features inside the space (also blocks adb shell into the profile). */
         BlockDebugging(UserManager.DISALLOW_DEBUGGING_FEATURES, defaultOn = true),
         /** No adding accounts inside the space (a work account belongs to the parent). */

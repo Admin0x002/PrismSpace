@@ -1,5 +1,7 @@
 package com.yzddmr6.prismspace.provisioning
 
+import com.yzddmr6.prismspace.failure.FailureReason
+import com.yzddmr6.prismspace.failure.PrismFailureException
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.SystemClock
@@ -35,8 +37,8 @@ data class PackageResult(val target: SystemAppTarget, val outcome: PackageOutcom
 
 internal data class BlockableAppFact(
     val pkg: String,
-    val hidden: Boolean,
-    val suspended: Boolean,
+    val hidden: Boolean?,
+    val suspended: Boolean?,
     val inBlocklist: Boolean,
 )
 
@@ -79,8 +81,8 @@ internal class SystemAppPolicyEngine(
     fun converge(reason: ConvergeReason, provisionState: Int): ApplyReport {
         val stored = persistence.read()
         val collected = facts(stored.overrides.keys + SystemAppDefaults.packages)
-        val state = ensureInitialized(stored, collected, provisionState)
-        return applyPolicy(state, collected, reason, force = emptySet())
+        val (state, undecided) = ensureInitialized(stored, collected, provisionState)
+        return applyPolicy(state, collected, reason, force = emptySet(), undecided = undecided)
     }
 
     fun applySelection(
@@ -90,7 +92,7 @@ internal class SystemAppPolicyEngine(
     ): SystemAppApplyReportDto {
         val stored = persistence.read()
         val collected = facts(stored.overrides.keys + SystemAppDefaults.packages + changes.map { it.pkg })
-        val initial = ensureInitialized(stored, collected, provisionState)
+        val (initial, undecided) = ensureInitialized(stored, collected, provisionState)
         val ignoredCritical = changes.filter { it.pkg in collected.critical }.map { it.pkg }.distinct()
         val accepted = changes.filterNot { it.pkg in collected.critical }
         val overrides = LinkedHashMap(initial.overrides)
@@ -110,9 +112,9 @@ internal class SystemAppPolicyEngine(
             null -> initial.status
         }
         val updated = initial.copy(status = status, overrides = overrides)
-        if (!persistence.write(updated)) error("Failed to persist system app selection")
+        if (!persistence.write(updated)) throw PrismFailureException(FailureReason.ProfileStorageUnwritable, "persist system app selection: write=false")
         val force = accepted.mapTo(LinkedHashSet()) { it.pkg }
-        val report = applyPolicy(updated, collected, ConvergeReason.Selection, force)
+        val report = applyPolicy(updated, collected, ConvergeReason.Selection, force, undecided)
         // Report the packages this selection touched plus any whose target flipped with the status.
         val reported = LinkedHashSet<String>(force).apply { addAll(report.results.keys) }
         val available = ArrayList<String>(); val unavailable = ArrayList<String>()
@@ -148,7 +150,7 @@ internal class SystemAppPolicyEngine(
     fun blockablePage(provisionState: Int, pageIndex: Int, pageSize: Int): BlockableAppPage {
         val stored = persistence.read()
         val collected = facts(stored.overrides.keys + SystemAppDefaults.packages + SystemAppBlocklist.packages)
-        val state = ensureInitialized(stored, collected, provisionState)
+        val (state, _) = ensureInitialized(stored, collected, provisionState)
         val blockable = collected.facts.asSequence()
             .filter { it.isSystem && it.installed && it.pkg !in collected.critical }
             .map { it.pkg }
@@ -165,8 +167,8 @@ internal class SystemAppPolicyEngine(
             val actual = safeState(pkg)
             BlockableAppFact(
                 pkg = pkg,
-                hidden = actual?.hidden == true,
-                suspended = actual?.suspended == true,
+                hidden = actual?.hidden,
+                suspended = actual?.suspended,
                 inBlocklist = pkg in SystemAppBlocklist.packages,
             )
         }
@@ -176,8 +178,8 @@ internal class SystemAppPolicyEngine(
     fun selectionPage(provisionState: Int, pageIndex: Int, pageSize: Int): SystemAppSelectionPage {
         val stored = persistence.read()
         val collected = facts(stored.overrides.keys + SystemAppDefaults.packages)
-        val state = ensureInitialized(stored, collected, provisionState)
-        val targets = evaluate(state, collected)
+        val (state, undecided) = ensureInitialized(stored, collected, provisionState)
+        val targets = evaluate(state, collected, undecided)
         val factsByPkg = collected.facts.associateBy(PackageFact::pkg)
         val pkgs = sortedSetOf<String>().apply {
             collected.facts.filter { it.isSystem && it.hasLauncherEntry }.mapTo(this) { it.pkg }
@@ -209,8 +211,10 @@ internal class SystemAppPolicyEngine(
     fun listSnapshot(provisionState: Int): SystemAppListSnapshot {
         val stored = persistence.read()
         val collected = facts(stored.overrides.keys + SystemAppDefaults.packages)
-        val state = ensureInitialized(stored, collected, provisionState)
-        val targets = evaluate(state, collected)
+        val (state, undecided) = ensureInitialized(stored, collected, provisionState)
+        val targets = evaluate(state, collected, undecided)
+        // Any hidden target counts here: a HiddenOnly package is just as absent from the space list
+        // as an Unavailable one (the split quadrants are independent platform switches).
         val hidden = targets.filterValues { it.hidden }.keys
         // R5/R6: available because of the user's selection (explicit or confirmed default). Critical
         // packages (R1) are infrastructure kept by the platform invariant, never a user's clone.
@@ -220,31 +224,39 @@ internal class SystemAppPolicyEngine(
         return SystemAppListSnapshot(hidden, collected.enabledLauncherPackages, collected.entryActions, enabled)
     }
 
-    private fun evaluate(state: SystemAppPolicyState, collected: SystemAppFacts) = SystemAppPolicy.evaluate(PolicyInputs(
+    private fun evaluate(state: SystemAppPolicyState, collected: SystemAppFacts, undecided: Set<String>) = SystemAppPolicy.evaluate(PolicyInputs(
         defaultSet = effectiveDefaultSet(state.status),
         criticalSet = collected.critical,
         exemptSet = collected.exempt,
         overrides = state.overrides,
         facts = collected.facts,
         blockedSet = SystemAppBlocklist.packages,
+        undecided = undecided,
     ))
 
-    /** First contact with a space: zero-diff seeding for completed spaces, Pending for fresh ones. */
-    private fun ensureInitialized(stored: SystemAppPolicyState, collected: SystemAppFacts, provisionState: Int): SystemAppPolicyState {
-        if (stored.status != null) return stored
-        val initialized = if (needsPolicySeeding(provisionState, stored.status)) seed(stored, collected)
-            else stored.copy(status = SelectionStatus.Pending)
-        if (!persistence.write(initialized)) error("Failed to persist system app policy state")
-        return initialized
+    /**
+     * First contact with a space: zero-diff seeding for completed spaces, Pending for fresh ones.
+     * Also returns the packages a seeding pass could not read: seeding stays unfinished (status null,
+     * retried next pass) and those packages are never made unavailable meanwhile.
+     */
+    private fun ensureInitialized(stored: SystemAppPolicyState, collected: SystemAppFacts, provisionState: Int): Pair<SystemAppPolicyState, Set<String>> {
+        if (stored.status != null) return stored to emptySet()
+        val (initialized, undecided) = if (needsPolicySeeding(provisionState, stored.status)) seed(stored, collected)
+            else stored.copy(status = SelectionStatus.Pending) to emptySet()
+        if (!persistence.write(initialized)) throw PrismFailureException(FailureReason.ProfileStorageUnwritable, "persist system app policy state: write=false")
+        return initialized to undecided
     }
 
-    private fun seed(stored: SystemAppPolicyState, collected: SystemAppFacts): SystemAppPolicyState {
+    private fun seed(stored: SystemAppPolicyState, collected: SystemAppFacts): Pair<SystemAppPolicyState, Set<String>> {
         val overrides = LinkedHashMap(stored.overrides)
         val lastApplied = LinkedHashMap(stored.lastApplied)
+        val undecided = LinkedHashSet<String>()
         var enabled = 0; var disabled = 0
         collected.facts.filter { it.isSystem && it.hasLauncherEntry && it.installed &&
-                it.pkg !in collected.critical && it.pkg !in collected.exempt }.forEach { fact ->
-            val current = safeState(fact.pkg) ?: return@forEach
+                it.pkg !in collected.critical && collected.exempt?.contains(it.pkg) != true }.forEach { fact ->
+            // An unreadable state is not "visible" and not "removed": the package is left alone until it can be read.
+            val current = safeState(fact.pkg)
+            if (current == null) { undecided += fact.pkg; return@forEach }
             // Hidden ∧ suspended is the "removed" encoding; anything else (visible, user-frozen,
             // whole-space pause) stays available without any DPM write, preserving the freeze.
             if (current.hidden && current.suspended) {
@@ -253,8 +265,9 @@ internal class SystemAppPolicyEngine(
                 overrides[fact.pkg] = SystemAppOverride.Enabled; lastApplied[fact.pkg] = SystemAppTarget.Available; enabled++
             }
         }
-        log("policy_seed u=$userId enabled=$enabled disabled=$disabled")
-        return SystemAppPolicyState(SelectionStatus.Deferred, overrides, lastApplied)
+        log("policy_seed u=$userId enabled=$enabled disabled=$disabled" + if (undecided.isEmpty()) "" else " undecided=${undecided.size}")
+        val status = if (undecided.isEmpty()) SelectionStatus.Deferred else null
+        return SystemAppPolicyState(status, overrides, lastApplied) to undecided
     }
 
     private fun applyPolicy(
@@ -262,15 +275,16 @@ internal class SystemAppPolicyEngine(
         collected: SystemAppFacts,
         reason: ConvergeReason,
         force: Set<String>,
+        undecided: Set<String>,
     ): ApplyReport {
         val started = clock()
         val defaults = effectiveDefaultSet(state.status)
         log("policy_inputs u=$userId reason=${reason.name.lowercase()} status=${state.status} facts=${collected.facts.size}" +
             " launcherSystem=${collected.facts.count { it.isSystem && it.hasLauncherEntry }} critical=${collected.critical.size}" +
-            " default=${defaults.size} exempt=${collected.exempt.size}" +
+            " default=${defaults.size} exempt=${collected.exempt?.size ?: "unknown"} undecided=${undecided.size}" +
             " overridesOn=${state.overrides.count { it.value == SystemAppOverride.Enabled }}" +
             " overridesOff=${state.overrides.count { it.value == SystemAppOverride.Disabled }}")
-        val targets = evaluate(state, collected)
+        val targets = evaluate(state, collected, undecided)
         val candidates = packagesToConverge(targets, state.lastApplied, collected.critical, force)
         val current = candidates.associateWith { safeState(it) }
         val plans = planSystemAppTransitions(targets, current, state.lastApplied, collected.critical, force)
@@ -293,6 +307,10 @@ internal class SystemAppPolicyEngine(
             val previous = state.lastApplied[pkg]
             if (!failed) lastApplied[pkg] = target.kind() else if (previous != null) lastApplied[pkg] = previous
         }
+        // A target withheld for an unknown input keeps its last decision, so the next pass with
+        // definite facts does not mistake it for a changed target.
+        if (collected.exempt == null || undecided.isNotEmpty())
+            state.lastApplied.forEach { (pkg, previous) -> if (pkg !in targets) lastApplied[pkg] = previous }
         if (lastApplied != state.lastApplied && !persistence.write(state.copy(lastApplied = lastApplied)))
             log("policy_persist_failed u=$userId")
         val report = ApplyReport(results, applied, skippedUnchanged = targets.size - candidates.size)
@@ -442,14 +460,14 @@ internal class SystemAppPolicyEngine(
         val critical = SystemAppsManager.detectCriticalSystemPackages(context.packageManager)
         val engine = SystemAppPolicyEngine(
             persistence = InMemorySystemAppPolicyPersistence(SystemAppPolicyState(status = SelectionStatus.Deferred)),
-            facts = { SystemAppFacts(emptyList(), critical, emptySet(), emptySet()) },
+            facts = { SystemAppFacts(emptyList(), critical, emptySet(), emptySet(), emptyMap()) },
             port = DpmSystemAppStatePort(policies, context.packageManager),
             log = { DiagnosticLog.i(TAG, it) },
             userId = Users.currentId(),
             clock = SystemClock::elapsedRealtime,
         )
         DiagnosticLog.i(TAG, "policy_parent_critical_only reason=${reason.name.lowercase()}")
-        return engine.converge(reason, provisionState = FIRST_COMPLETED_POST_PROVISION_STATE)
+        return engine.converge(reason, provisionState = ProvisionProgress.FIRST_COMPLETED)
     }
 
     private fun engine(context: Context, policies: DevicePolicies) = SystemAppPolicyEngine(
@@ -463,9 +481,8 @@ internal class SystemAppPolicyEngine(
 
     /** Same default-preference key the engine module's provisioning state machine owns. */
     private fun provisionState(context: Context): Int =
-        @Suppress("DEPRECATION") PreferenceManager.getDefaultSharedPreferences(context).getInt(PREF_KEY_PROVISION_STATE, 0)
+        @Suppress("DEPRECATION") PreferenceManager.getDefaultSharedPreferences(context).getInt(ProvisionProgress.KEY, ProvisionProgress.NONE)
 
-    private const val PREF_KEY_PROVISION_STATE = "provision.state"
     private const val TAG = "Prism.SysAppPolicy"
 }
 

@@ -1,10 +1,10 @@
 package com.yzddmr6.prismspace.data
 
-import android.content.BroadcastReceiver
+import com.yzddmr6.prismspace.failure.Failure
+import com.yzddmr6.prismspace.failure.FailureReason
+import com.yzddmr6.prismspace.failure.record
 import android.content.Context
 import android.content.Intent
-import android.content.Intent.EXTRA_USER
-import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.LauncherApps
 import android.content.pm.PackageManager.MATCH_UNINSTALLED_PACKAGES
@@ -39,7 +39,6 @@ import com.yzddmr6.prismspace.util.Users
 import com.yzddmr6.prismspace.util.Users.Companion.isParentProfile
 import com.yzddmr6.prismspace.util.Users.Companion.toId
 import java.util.concurrent.ConcurrentHashMap
-import java.util.function.Predicate
 
 /**
  * PrismSpace-specific [AppListProvider]
@@ -59,49 +58,20 @@ class PrismAppListProvider : AppListProvider<PrismAppInfo>() {
 	}
 
 	operator fun get(pkg: String, profile: UserHandle): PrismAppInfo? {
-		return if (profile.isParentProfile()) super.get(pkg) else loadAppsInProfileIfNotYet(profile)[pkg]
-	}
-
-	fun addPlaceholder(pkg: String, profile: UserHandle) {
-		if (get(pkg, profile) != null) return
-		val info = getApplicationInfoIncludingUninstalled(pkg, profile) ?: return
-
-		Log.i(TAG, "Add placeholder for $pkg in profile ${profile.toId()}")
-		val app = PrismAppInfo(this, profile, info, null)
-		mPrismAppMap[profile]!![pkg] = app
-		notifyUpdate(setOf(app))
-	}
-
-	fun removePlaceholder(pkg: String, profile: UserHandle) {
-		val appsInProfile = mPrismAppMap[profile] ?: return
-		val app = appsInProfile[pkg] ?: return
-		if (! app.isPlaceHolder) return
-		Log.i(TAG, "Remove placeholder for $pkg in profile ${profile.toId()}")
-		appsInProfile.remove(pkg)
-		notifyUpdate(setOf(app))
+		return if (profile.isParentProfile()) super.get(pkg) else loadProfileApps(profile).apps[pkg]
 	}
 
 	fun isInstalled(pkg: String, profile: UserHandle) = get(pkg, profile)?.run { installed && shouldShowAsEnabled() } == true
-
-	fun isExclusive(app: PrismAppInfo): Boolean {
-		if (app.user.isParentProfile() && ! Users.hasProfile()) return true
-		return Users.getProfilesManagedByPrism().asSequence().plus(Users.parentProfile).minus(app.user).all { profile ->
-			! isInstalled(app.packageName, profile) }
-	}
 
 	override fun createEntry(current: ApplicationInfo, last: PrismAppInfo?): PrismAppInfo {
 		return PrismAppInfo(this, UserHandles.getUserHandleForUid(current.uid), current, last)
 	}
 
-	fun createEntryWithLabel(current: ApplicationInfo, last: PrismAppInfo?, label: CharSequence): PrismAppInfo {
-		return PrismAppInfo(this, UserHandles.getUserHandleForUid(current.uid), current, last, label)
-	}
-
 	override fun onAppLabelUpdate(pkg: String, label: String) {
 		super.onAppLabelUpdate(pkg, label)
-		Users.getProfilesManagedByPrism().forEach { profile ->
-			val appsInProfile = mPrismAppMap[profile] ?: return@forEach
-			val entry = appsInProfile[pkg] ?: return@forEach
+		Users.profile?.let { profile ->
+			val appsInProfile = mPrismAppMap[profile] ?: return@let
+			val entry = appsInProfile[pkg] ?: return@let
 			Log.d(TAG, "Label updated for $pkg in profile ${profile.toId()}: $label")
 			val newEntry = PrismAppInfo(this, profile, entry, null)
 			appsInProfile[pkg] = newEntry
@@ -109,55 +79,71 @@ class PrismAppListProvider : AppListProvider<PrismAppInfo>() {
 		}
 	}
 
-	fun installedApps(profile: UserHandle): Collection<PrismAppInfo>
-	= if (profile.isParentProfile()) installedAppsInOwnerUser() else loadAppsInProfileIfNotYet(profile).values
+	fun installedApps(profile: UserHandle): Collection<PrismAppInfo> = installedAppsSnapshot(profile).apps
 
-	private fun loadAppsInProfileIfNotYet(profile: UserHandle): Map<String, PrismAppInfo>
-	= if (! Users.isProfileManagedByPrism(context(), profile)) emptyMap() else mPrismAppMap.getOrPut(profile) { refresh(profile) }
+	/** The space's list with its completeness; the main space's own list is always complete. */
+	fun installedAppsSnapshot(profile: UserHandle): ProfileAppsSnapshot =
+		if (profile.isParentProfile()) ProfileAppsSnapshot(installedAppsInOwnerUser(), complete = true)
+		else loadProfileApps(profile).let { ProfileAppsSnapshot(it.apps.values, it.complete) }
+
+	/**
+	 * Only a complete snapshot (every page answered by the space itself, every policy fact known) is
+	 * cached as the space's list. A fallback (bridge unavailable: apps visible to the main space that
+	 * are installed in both) is returned marked incomplete and never cached, so the next read after the
+	 * space becomes reachable asks the space again instead of serving the fallback until process end.
+	 */
+	private fun loadProfileApps(profile: UserHandle): LoadedProfileApps {
+		if (profile != Users.profile) return LoadedProfileApps(ArrayMap(), complete = false)
+		mPrismAppMap[profile]?.let { return LoadedProfileApps(it, complete = true) }
+		val loaded = refresh(profile)
+		if (loaded.complete) mPrismAppMap[profile] = loaded.apps
+		else DiagnosticLog.onChange(TAG, "profile_list_incomplete:${profile.toId()}", "profile list incomplete user=${profile.toId()} apps=${loaded.apps.size}")
+		return loaded
+	}
+
+	private class LoadedProfileApps(val apps: MutableMap<String, PrismAppInfo>, val complete: Boolean)
 
 	private fun initializeMonitor() {
 		Log.d(TAG, "Initializing monitor...")
 
 		mLauncherApps.registerCallback(mCallback, Handler(Looper.getMainLooper()))
-
-		context().registerReceiver(object : BroadcastReceiver() {
-			override fun onReceive(context: Context, intent: Intent) { @Suppress("DEPRECATION")
-				val profile = intent.getParcelableExtra<UserHandle>(EXTRA_USER) ?: return
-				Log.i(TAG, "Profile removed: ${profile.toId()}")
-				mPrismAppMap[profile]?.clear()
-			}
-		}, IntentFilter(Intent.ACTION_MANAGED_PROFILE_REMOVED))
 	}
 
-	private fun refresh(profile: UserHandle): ArrayMap<String, PrismAppInfo> {
+	/**
+	 * Drops everything cached for [userId]: its package list and the facts of its last snapshot. Called by
+	 * the space state source only (the space went away, or became usable again), never by a screen; the
+	 * next read loads the profile afresh.
+	 */
+	fun forgetProfile(userId: Int) {
+		val profile = UserHandles.of(userId)
+		Log.i(TAG, "Forget cached apps of profile $userId")
+		mPrismAppMap.remove(profile)
+		mPolicyHidden.remove(profile)
+		mPolicyEnabled.remove(profile)
+		mLauncherEntries.remove(profile)
+		mEntryActions.remove(profile)
+	}
+
+	private fun refresh(profile: UserHandle): LoadedProfileApps {
 		Log.d(TAG, "Refresh apps in PrismSpace ${profile.toId()}")
 		// On recent Android builds, MATCH_UNINSTALLED_PACKAGES or MATCH_ALL in the parent user
 		// no longer returns frozen apps in PrismSpace.
 		var snapshotsByPackage: Map<String, ProfileAppEntry> = emptyMap()
+		var complete = profile == Users.current()
 		val appsInProfile = if (profile != Users.current()) {
 			when (val outcome = queryProfileApps(profile)) {
 				is ShuttleOutcome.Value -> outcome.value?.also { entries ->
 					snapshotsByPackage = entries.associateBy(ProfileAppEntry::packageName)
+					complete = profileEntriesComplete(entries)
 					// Policy state is profile-side truth; the parent only caches it per snapshot.
-					mPolicyHidden[profile] = entries.filter(ProfileAppEntry::policyHidden).mapTo(HashSet(), ProfileAppEntry::packageName)
-					mPolicyEnabled[profile] = entries.filter(ProfileAppEntry::policyEnabled).mapTo(HashSet(), ProfileAppEntry::packageName)
-					mLauncherEntries[profile] = entries.filter(ProfileAppEntry::launcherEntry).mapTo(HashSet(), ProfileAppEntry::packageName)
+					mPolicyHidden[profile] = entries.filter { it.policyHidden == true }.mapTo(HashSet(), ProfileAppEntry::packageName)
+					mPolicyEnabled[profile] = entries.filter { it.policyEnabled == true }.mapTo(HashSet(), ProfileAppEntry::packageName)
+					mLauncherEntries[profile] = knownLauncherEntries(entries)
 					mEntryActions[profile] = entries.mapNotNull { e -> e.entryAction?.let { e.packageName to it } }.toMap()
 				}?.asSequence()?.map(ProfileAppEntry::toApplicationInfo)
-				is ShuttleOutcome.NotReady -> null.also {
-					Log.w(TAG, "Unable to refresh profile apps user=${profile.toId()}: shuttle not ready ${outcome.cause}")
-				}
-				ShuttleOutcome.TimedOut -> null.also {
-					Log.w(TAG, "Unable to refresh profile apps user=${profile.toId()}: shuttle timed out")
-				}
-				is ShuttleOutcome.Failed -> null.also {
-					Log.w(TAG, "Unable to refresh profile apps user=${profile.toId()}", outcome.error)
-				}
-				is ShuttleOutcome.Skipped -> null.also {
-					// A paused/locked space is an expected state, not a fault.
-					val message = "Unable to refresh profile apps user=${profile.toId()}: ${outcome.reason}"
-					if (outcome.reason == ShuttleProvider.PROFILE_UNAVAILABLE) Log.i(TAG, message) else Log.w(TAG, message)
-				}
+				// The failure already has its one record (bridge or query below); a paused or locked
+				// space simply shows no dual-space list.
+				is ShuttleOutcome.Failed -> null
 			}
 		} else (context().packageManager.getInstalledApplications(PM_FLAGS_APP_INFO)
 				+ context().queryLaunchableAppsInCurrentUser()).asSequence()
@@ -169,18 +155,16 @@ class PrismAppListProvider : AppListProvider<PrismAppInfo>() {
 		val appsInProfileList = appsInProfile?.toList().orEmpty()
 		val visibleOrKnownAppList = visibleOrKnownApps.toList()
 		val apps = mergeAppsByPackage(appsInProfileList.asSequence(), visibleOrKnownAppList.asSequence())
-		return apps.associateByTo(ArrayMap(), ApplicationInfo::packageName) { info ->
+		return LoadedProfileApps(apps.associateByTo(ArrayMap(), ApplicationInfo::packageName) { info ->
 			PrismAppInfo(this, profile, info, null).also { app ->
-				snapshotsByPackage[info.packageName]?.let { snapshot ->
-					app.setHidden(snapshot.hidden)
-				}
+				snapshotsByPackage[info.packageName]?.hidden?.let(app::setHidden)
 			}
-		}
+		}, complete)
 	}
 
 	private fun queryProfileApps(profile: UserHandle): ShuttleOutcome<List<ProfileAppEntry>> {
 		val target = BridgeTargets.profile(profile.toId())
-			?: return ShuttleOutcome.Skipped("profile_missing")
+			?: return ShuttleOutcome.Failed(Failure(FailureReason.SpaceMissing, QUERY_APPS_OPERATION, "unmanaged profile", profile.toId()))
 		val accumulator = ProfileAppPageAccumulator()
 		var pageIndex = 0
 		do {
@@ -189,18 +173,17 @@ class PrismAppListProvider : AppListProvider<PrismAppInfo>() {
 			)) {
 				is ShuttleOutcome.Value -> {
 					val page = outcome.value ?: return ShuttleOutcome.Failed(
-						IllegalStateException("Profile app page returned null"),
+						Failure(FailureReason.Unexpected, QUERY_APPS_OPERATION, "page $pageIndex returned null", profile.toId()).record(),
 					)
 					if (!accumulator.accept(page)) return ShuttleOutcome.Value(accumulator.entries)
 					pageIndex++
 				}
-				is ShuttleOutcome.NotReady -> return outcome
-				ShuttleOutcome.TimedOut -> return ShuttleOutcome.TimedOut
 				is ShuttleOutcome.Failed -> return outcome
-				is ShuttleOutcome.Skipped -> return outcome
 			}
 		} while (pageIndex < MAX_PROFILE_APP_PAGES)
-		return ShuttleOutcome.Failed(IllegalStateException("Profile app pagination exceeded $MAX_PROFILE_APP_PAGES pages"))
+		return ShuttleOutcome.Failed(
+			Failure(FailureReason.Unexpected, QUERY_APPS_OPERATION, "pagination exceeded $MAX_PROFILE_APP_PAGES pages", profile.toId()).record(),
+		)
 	}
 
 	private fun getAppInfo(pkg: String, profile: UserHandle): ApplicationInfo? {
@@ -238,8 +221,11 @@ class PrismAppListProvider : AppListProvider<PrismAppInfo>() {
 	/** Whether the profile-side policy makes [pkg] available by the user's choice (the user's 分身). */
 	fun isPolicyEnabled(profile: UserHandle, pkg: String): Boolean = mPolicyEnabled[profile]?.contains(pkg) == true
 
-	/** Enabled launcher entry from the last profile snapshot; null when no snapshot covers [profile]. */
-	fun snapshotLauncherEntry(profile: UserHandle, pkg: String): Boolean? = mLauncherEntries[profile]?.contains(pkg)
+	/**
+	 * Enabled launcher entry from the last profile snapshot; null when it is unknown: no snapshot
+	 * covers [profile] or [pkg], or the profile side could not establish it (a hidden package).
+	 */
+	fun snapshotLauncherEntry(profile: UserHandle, pkg: String): Boolean? = mLauncherEntries[profile]?.get(pkg)
 
 	/** Profile-side action that opens [pkg]'s UI when it has no launcher entry (e.g. HyperOS Settings). */
 	fun snapshotEntryAction(profile: UserHandle, pkg: String): String? = mEntryActions[profile]?.get(pkg)
@@ -306,14 +292,12 @@ class PrismAppListProvider : AppListProvider<PrismAppInfo>() {
 	private val mLauncherApps by lazy { context().getSystemService(Context.LAUNCHER_APPS_SERVICE) as LauncherApps }
 	private val mPolicyHidden = ConcurrentHashMap<UserHandle, Set<String>>()
 	private val mPolicyEnabled = ConcurrentHashMap<UserHandle, Set<String>>()
-	private val mLauncherEntries = ConcurrentHashMap<UserHandle, Set<String>>()
+	private val mLauncherEntries = ConcurrentHashMap<UserHandle, Map<String, Boolean>>()
 	private val mEntryActions = ConcurrentHashMap<UserHandle, Map<String, String>>()
 	private val mCriticalSystemPackages by lazy { SystemAppsManager.detectCriticalSystemPackages(context().packageManager) }
 
 	companion object {
 		@JvmStatic fun getInstance(context: Context): PrismAppListProvider = AppListProvider.getInstance(context)
-		@JvmStatic fun excludeSelf(context: Context) = exclude(context.packageName)
-		private fun exclude(pkg: String) = Predicate { app: PrismAppInfo -> pkg != app.packageName }
 		private const val MAX_PROFILE_APP_PAGES = 1_000
 	}
 }
@@ -336,21 +320,27 @@ internal object MobileAppListPort : AppListPort {
         if (startLong >= apps.size) return ProfileAppPage(emptyList(), false)
         val start = startLong.toInt()
         val end = minOf(start + effectiveSize, apps.size)
-        // The policy is evaluated once per page, not per entry.
-        val policy = runCatching { SystemAppPolicyRuntime.listSnapshot(context) }.getOrElse { error ->
+        // The launcher-entry fact is the platform's own answer for this user, independent of the
+        // system app policy (whose snapshot may be empty): one query per page.
+        val launcherPackages = runCatching {
+            context.packageManager.queryIntentActivities(launcher, MATCH_UNINSTALLED_PACKAGES)
+                .mapNotNullTo(HashSet()) { it.activityInfo?.packageName }
+        }.getOrNull()
+        // The policy is evaluated once per page, not per entry. Unavailable is unknown (null), never
+        // "no package is hidden or enabled by the policy".
+        val policy = runCatching { SystemAppPolicyRuntime.listSnapshot(context) }.onFailure { error ->
             DiagnosticLog.w(TAG, "system app policy snapshot unavailable", error)
-            SystemAppListSnapshot.EMPTY
-        }
+        }.getOrNull()
         return ProfileAppPage(
-            apps.subList(start, end).map { it.toProfileAppEntry(context, policy) },
+            apps.subList(start, end).map { it.toProfileAppEntry(context, policy, launcherPackages) },
             hasMore = end < apps.size,
         )
     }
 
-    private fun ApplicationInfo.toProfileAppEntry(context: Context, policy: SystemAppListSnapshot): ProfileAppEntry {
+    private fun ApplicationInfo.toProfileAppEntry(context: Context, policy: SystemAppListSnapshot?, launcherPackages: Set<String>?): ProfileAppEntry {
         val hidden = AppInfo.isHidden(this) ?: runCatching {
             !context.getSystemService(LauncherApps::class.java).isPackageEnabled(packageName, Users.current())
-        }.getOrDefault(false)
+        }.getOrNull()
         return ProfileAppEntry(
             packageName = packageName,
             uid = uid,
@@ -363,10 +353,10 @@ internal object MobileAppListPort : AppListPort {
             sourceDir = sourceDir,
             publicSourceDir = publicSourceDir,
             splitSourceDirs = splitSourceDirs?.toList().orEmpty(),
-            launcherEntry = packageName in policy.enabledLauncherPackages,
-            policyHidden = packageName in policy.policyHidden,
-            entryAction = policy.entryActions[packageName],
-            policyEnabled = packageName in policy.policyEnabled,
+            launcherEntry = launcherEntryFact(launcherPackages?.let { packageName in it }, hidden),
+            policyHidden = policy?.let { packageName in it.policyHidden },
+            entryAction = policy?.entryActions?.get(packageName),
+            policyEnabled = policy?.let { packageName in it.policyEnabled },
         )
     }
 }
@@ -386,6 +376,34 @@ private fun ProfileAppEntry.toApplicationInfo() = ApplicationInfo().also { info 
 
 private const val TAG = "Prism.ALP"
 
+/**
+ * "Has an enabled launcher entry" for one profile package, answered once at the source.
+ * [listed] is whether the launcher query of this user returned the package (null: the query failed).
+ * Being listed is a definite yes. Not being listed is a definite no only for a visible package: the
+ * platform leaves a hidden (frozen) package out of launcher resolution, so for a hidden package
+ * absence proves nothing and the fact is unknown. Consumers block only on a definite no; an unknown
+ * fact is settled by the launch itself after unfreezing.
+ */
+internal fun launcherEntryFact(listed: Boolean?, hidden: Boolean?): Boolean? = when {
+    listed == true -> true
+    listed == false && hidden == false -> false
+    else -> null
+}
+
+/** The main side's cache of the profile facts: only the known ones (true / false); unknown is absent. */
+internal fun knownLauncherEntries(entries: List<ProfileAppEntry>): Map<String, Boolean> =
+    entries.mapNotNull { entry -> entry.launcherEntry?.let { entry.packageName to it } }.toMap()
+
+/** One space's app list and whether it is complete (see [PrismAppListProvider.installedAppsSnapshot]).
+ *  Counts, "already added" marks and batch scopes may only conclude from a complete snapshot. */
+class ProfileAppsSnapshot(val apps: Collection<PrismAppInfo>, val complete: Boolean)
+
+/** The space's own answer is complete only when every system package carries its policy facts
+ *  (whether it is the user's 分身 depends on them); third-party packages never need them. */
+internal fun profileEntriesComplete(entries: List<ProfileAppEntry>): Boolean = entries.none { entry ->
+	entry.flags and ApplicationInfo.FLAG_SYSTEM != 0 && (entry.policyHidden == null || entry.policyEnabled == null)
+}
+
 internal fun mergeAppsByPackage(
 	profileApps: Sequence<ApplicationInfo>, visibleOrKnownApps: Sequence<ApplicationInfo>
 ): Sequence<ApplicationInfo> {
@@ -394,3 +412,5 @@ internal fun mergeAppsByPackage(
 	profileApps.forEach { merged[it.packageName] = it }
 	return merged.values.asSequence()
 }
+
+private const val QUERY_APPS_OPERATION = "app_list.query_profile_apps"

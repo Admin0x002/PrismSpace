@@ -21,10 +21,33 @@ public class PrismProvisioningRevisionTest {
         assertTrue(PrismProvisioning.shouldRunOneTimePostProvisionMigration(9, 10));
     }
 
-    @Test public void revisionIsBumpedForTransferForwarding() throws Exception {
+    @Test public void revisionIsBumpedForLaunchRelayFilter() throws Exception {
+        assertEquals(15, currentRevision());
+    }
+
+    /** Revision 14 drops the API (FREEZE / UNFREEZE / LAUNCH) and SHOW_APP_INFO filters: a rev-13 space
+     *  must take the one-time clear-and-reinstall migration on its next incremental provisioning. */
+    @Test public void revision13SpacesRunLegacyFilterRemovalMigration() throws Exception {
+        final int revision = currentRevision();
+        assertTrue(PrismProvisioning.shouldRunOneTimePostProvisionMigration(13, revision));
+        assertTrue(PrismProvisioning.shouldRunOneTimePostProvisionMigration(3, revision));
+        assertFalse(PrismProvisioning.shouldRunOneTimePostProvisionMigration(2, revision));
+        assertTrue(PrismProvisioning.shouldConvergeIncrementally(14));
+    }
+
+    /** Revision 15 adds the main -> dual launch-relay filter: a rev-14 space must take the one-time
+     *  clear-and-reinstall migration; a rev-15 space is current. */
+    @Test public void revision14SpacesRunLaunchRelayMigration() throws Exception {
+        final int revision = currentRevision();
+        assertTrue(PrismProvisioning.shouldRunOneTimePostProvisionMigration(14, revision));
+        assertFalse(PrismProvisioning.shouldRunOneTimePostProvisionMigration(15, revision));
+        assertTrue(PrismProvisioning.shouldConvergeIncrementally(15));
+    }
+
+    private static int currentRevision() throws Exception {
         final java.lang.reflect.Field field = PrismProvisioning.class.getDeclaredField("POST_PROVISION_REV");
         field.setAccessible(true);
-        assertEquals(13, field.getInt(null));
+        return field.getInt(null);
     }
 
     @Test public void previousRevisionsRunTransferForwardingMigration() {
@@ -64,6 +87,21 @@ public class PrismProvisioningRevisionTest {
         assertTrue(PrismProvisioning.shouldConvergeIncrementally(3));
         assertTrue(PrismProvisioning.shouldConvergeIncrementally(12));
         assertTrue(PrismProvisioning.shouldConvergeIncrementally(13));
+    }
+
+    /** F14: a failed later step or a profile that is not enabled never records completion, so the
+     *  redelivered completion or "continue setup" runs provisioning again. */
+    @Test public void completionIsRecordedOnlyAfterEveryStepAndAnEnabledProfile() {
+        assertTrue(PrismProvisioning.mayRecordCompletion(null, true));
+        assertFalse(PrismProvisioning.mayRecordCompletion("post_provisioning", true));
+        assertFalse(PrismProvisioning.mayRecordCompletion("system_app_policy", true));
+        assertFalse(PrismProvisioning.mayRecordCompletion(null, false));
+    }
+
+    /** A state left at STARTED by a failed attempt is re-run by the duplicate completion broadcast. */
+    @Test public void anIncompleteAttemptIsNotSkippedAsADuplicateCompletion() {
+        assertTrue(PrismProvisioning.shouldRunProfilePostProvisioning(
+                DeviceAdminReceiver.ACTION_PROFILE_PROVISIONING_COMPLETE, ProvisionProgress.STARTED, 15));
     }
 
     @Test public void currentOrFutureStateSkipsMigration() {

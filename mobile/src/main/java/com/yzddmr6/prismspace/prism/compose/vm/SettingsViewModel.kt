@@ -1,12 +1,14 @@
 package com.yzddmr6.prismspace.prism.compose.vm
 
+import com.yzddmr6.prismspace.failure.Failure
+import com.yzddmr6.prismspace.failure.FailureReason
+import com.yzddmr6.prismspace.failure.failureDetail
+import com.yzddmr6.prismspace.prism.failure.FailureCenter
 import android.app.Application
 import android.app.Activity
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
-import android.os.Build
-import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.yzddmr6.prismspace.analytics.DiagnosticLog
@@ -14,55 +16,73 @@ import com.yzddmr6.prismspace.analytics.DiagnosticSection
 import com.yzddmr6.prismspace.bridge.BridgeTargets
 import com.yzddmr6.prismspace.controller.ClonePreparationStore
 import com.yzddmr6.prismspace.controller.PrismAppControl
-import com.yzddmr6.prismspace.controller.SpaceGovernanceClient
 import com.yzddmr6.prismspace.controller.SpaceConfigBackup
+import com.yzddmr6.prismspace.controller.SpaceGovernanceClient
 import com.yzddmr6.prismspace.controller.SpaceOverview
 import com.yzddmr6.prismspace.prism.compose.space.countsAsUserClone
+import com.yzddmr6.prismspace.prism.compose.space.isCountedClone
 import com.yzddmr6.prismspace.mobile.R
 import com.yzddmr6.prismspace.prism.compose.component.PrismLevel
-import com.yzddmr6.prismspace.prism.compose.space.BridgeHealthRepository
-import com.yzddmr6.prismspace.prism.compose.space.DeleteSpaceResult
+import com.yzddmr6.prismspace.prism.compose.space.DeletionEvent
+import com.yzddmr6.prismspace.prism.compose.space.DeletionFlow
+import com.yzddmr6.prismspace.prism.compose.space.DeletionOutcome
+import com.yzddmr6.prismspace.prism.compose.space.DeletionPrompt
+import com.yzddmr6.prismspace.prism.compose.space.reduce
+import com.yzddmr6.prismspace.prism.compose.space.DeletionPlan
+import com.yzddmr6.prismspace.prism.compose.space.DeletionRoute
+import com.yzddmr6.prismspace.prism.compose.space.InventoryResult
+import com.yzddmr6.prismspace.prism.compose.space.KnownSpace
+import com.yzddmr6.prismspace.prism.compose.space.OwnerFact
+import com.yzddmr6.prismspace.prism.compose.space.SpaceAction
+import com.yzddmr6.prismspace.prism.compose.space.SpaceActionRunner
+import com.yzddmr6.prismspace.prism.compose.space.SpaceCategory
 import com.yzddmr6.prismspace.prism.compose.space.SpaceDeletionCoordinator
-import com.yzddmr6.prismspace.prism.compose.space.PrismSpace
-import com.yzddmr6.prismspace.prism.compose.space.PrismSpaceKind
+import com.yzddmr6.prismspace.prism.compose.space.SpaceInventoryReader
+import com.yzddmr6.prismspace.prism.compose.space.UserKind
+import com.yzddmr6.prismspace.prism.compose.space.currentSpaceCatalog
+import com.yzddmr6.prismspace.prism.compose.space.planDeletion
+import com.yzddmr6.prismspace.prism.compose.space.ChannelSource
+import com.yzddmr6.prismspace.prism.compose.space.PrivilegedExecutorProvider
+import com.yzddmr6.prismspace.prism.compose.space.PrivilegedResolution
+import com.yzddmr6.prismspace.prism.compose.space.PrivilegedTransport
 import com.yzddmr6.prismspace.prism.compose.space.ProfileUnlocker
 import com.yzddmr6.prismspace.prism.compose.space.ProfileUnlockOutcome
 import com.yzddmr6.prismspace.prism.compose.space.SpaceRepository
 import com.yzddmr6.prismspace.prism.compose.space.SpaceRepositoryProvider
 import com.yzddmr6.prismspace.prism.compose.space.SpaceUsability
-import com.yzddmr6.prismspace.prism.compose.space.SpaceRecoveryPlan
 import com.yzddmr6.prismspace.prism.compose.space.SpaceStateRepository
 import com.yzddmr6.prismspace.prism.compose.space.SpaceSnapshot
-import com.yzddmr6.prismspace.prism.compose.space.recoveryPlan
 import com.yzddmr6.prismspace.prism.compose.space.presentSpace
 import com.yzddmr6.prismspace.prism.compose.space.SpacePresentationKind
-import com.yzddmr6.prismspace.prism.model.CapabilityAvailability
-import com.yzddmr6.prismspace.prism.model.CapabilityState
 import com.yzddmr6.prismspace.prism.model.PrismRootStatus
 import com.yzddmr6.prismspace.prism.model.PrismSettingsModeState
 import com.yzddmr6.prismspace.prism.model.PrismShizukuAdbStatus
 import com.yzddmr6.prismspace.prism.model.SettingsActionPlanner
-import com.yzddmr6.prismspace.prism.service.CapabilityService
+import com.yzddmr6.prismspace.shuttle.ShuttleOutcome
 import com.yzddmr6.prismspace.prism.service.ProfileEntryLauncher
-import com.yzddmr6.prismspace.prism.service.ProfileBridgeResult
-import com.yzddmr6.prismspace.prism.service.ProfileRecoveryService
-import com.yzddmr6.prismspace.setup.PrismSetup
 import com.yzddmr6.prismspace.setup.SetupFlow
+import com.yzddmr6.prismspace.util.Modules
 import com.yzddmr6.prismspace.shuttle.ShuttleProvider
 import com.yzddmr6.prismspace.util.PrismLocale
 import com.yzddmr6.prismspace.util.Users
 import com.yzddmr6.prismspace.util.Users.Companion.toId
 import com.yzddmr6.prismspace.util.UserHandles
 import com.yzddmr6.prismspace.space.SpaceState
-import eu.chainfire.libsuperuser.Shell
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.transformLatest
+import kotlinx.coroutines.flow.update
+import com.yzddmr6.prismspace.prism.failure.FailureRetry
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import rikka.shizuku.Shizuku
 
 // ---------------------------------------------------------------------------
 // Pure UI model — Android-free, fully unit-testable
@@ -73,7 +93,8 @@ import rikka.shizuku.Shizuku
  */
 data class SettingsModeRow(
     val title: String,
-    val summary: String,
+    /** Why the mode cannot be selected now and how to get it; null when a tap selects it. */
+    val unavailable: String?,
     val statusLabel: String,
     val isActive: Boolean,
 )
@@ -86,26 +107,47 @@ data class SettingsUiModel(
     val normalMode: SettingsModeRow,
     val shizukuAdbMode: SettingsModeRow,
     val rootMode: SettingsModeRow,
-    // Feedback message shown below the screen (e.g. snapshot result)
-    val feedbackMessage: String? = null,
-    val feedbackIsError: Boolean = false,
     val spaceFreezeState: SpaceFreezeState = SpaceFreezeState.Unknown,
     // Real aggregated dual-space usability (locked / bridge-down drive the 暂停所有分身 switch's
     // disabled reason) and the clone count used by the danger-zone delete confirmation.
     val spaceUsability: SpaceUsability = SpaceUsability.Unknown,
-    val cloneCount: Int = 0,
+    /** null = not known (the space's package list is not readable now): no number is shown. */
+    val cloneCount: Int? = null,
     // Single source of truth for which mode the user has selected
     val selectedMode: PrismMode = PrismMode.Normal,
     // Non-null when an update check found a newer release.
+    val updateInfo: UpdateInfo? = null,
+    // "My dual space": its state and the shared primary action (the same table as the Home button).
+    val spaceAction: SpaceAction = SpaceAction.None,
     val spaceActionTitle: String = "",
     val spaceActionSummary: String = "",
-    val spaceActionNeedsConfirmation: Boolean = true,
     val spaceActionEnabled: Boolean = true,
-    // Profiles with our package that are neither provisioned nor the primary (diagnostic row only).
-    val surplusProfileIds: List<Int> = emptyList(),
+    // Leftover spaces and other spaces (read-only), from public facts plus the latest inventory.
+    val otherSpaces: List<KnownSpaceRow> = emptyList(),
+    // 「检查全部空间」: offered only in Root / Shizuku mode, run only on the user's tap.
+    val inventoryOffered: Boolean = false,
+    val inventoryRunning: Boolean = false,
+    // How the dual space would be deleted, decided before any confirmation is shown.
+    val primaryDeletion: DeletionPlan = DeletionPlan.NotOffered,
+    // The deletion interaction and the inventory run: overlaid from their own flows (see uiState).
+    val deletionPrompt: DeletionPrompt? = null,
+    val deleteFinalStep: Boolean = false,
+    val deleting: Boolean = false,
 ) {
     val spaceSuspended: Boolean get() = spaceFreezeState == SpaceFreezeState.Frozen
 }
+
+/**
+ * The user's selected mode is persisted intent with one source of its own: it is overlaid on every
+ * render, so a facts build that read the previous choice can never show the old mode as selected.
+ */
+internal fun SettingsUiModel.withSelectedMode(mode: PrismMode): SettingsUiModel = copy(
+    selectedMode = mode,
+    normalMode = normalMode.copy(isActive = mode == PrismMode.Normal),
+    shizukuAdbMode = shizukuAdbMode.copy(isActive = mode == PrismMode.Shizuku),
+    rootMode = rootMode.copy(isActive = mode == PrismMode.Root),
+    inventoryOffered = mode != PrismMode.Normal,
+)
 
 // ---------------------------------------------------------------------------
 // Pure mapper — maps raw flags + PrismSettingsModeState to SettingsUiModel.
@@ -120,14 +162,19 @@ internal fun mapSettingsUiModel(
     profileOwner: Boolean,
     shizukuAuthorized: Boolean,
     modeState: PrismSettingsModeState,
-    capabilityState: CapabilityState,
+    runtime: RuntimeCapabilitySnapshot,
     selectedMode: PrismMode = PrismMode.Normal,
     res: StringResolver,
-    surplusProfileIds: List<Int> = emptyList(),
 ): SettingsUiModel {
-    val shizukuCapable = shizukuAuthorized && capabilityState.shizuku is CapabilityAvailability.Available
-    val rootCapable = capabilityState.root is CapabilityAvailability.Available
-    val preferredReady = when (selectedMode) {
+    val shizukuCapable = shizukuAuthorized && runtime.shizukuReady
+    // Root is usable for the mode body only when it is ready and the user chose it. Readiness is
+    // three-valued: an expired check (Unknown) is not "unavailable" and never raises the warning.
+    val rootCapable: Boolean? = if (runtime.preferredMode != PrismMode.Root) false else when (runtime.rootReadiness) {
+        is RootReadiness.ReadyUntil -> true
+        RootReadiness.Unavailable -> false
+        RootReadiness.Unknown -> null
+    }
+    val preferredReady: Boolean? = when (selectedMode) {
         PrismMode.Normal -> true
         PrismMode.Shizuku -> shizukuCapable
         PrismMode.Root -> rootCapable
@@ -139,14 +186,14 @@ internal fun mapSettingsUiModel(
     }
     val modeBody = when {
         !profileOwner -> res(R.string.lz_setvm_mode_body_not_created, emptyArray())
-        !preferredReady -> res(R.string.lz_setvm_mode_body_preference_unavailable, arrayOf(selectedTitle))
+        preferredReady == false -> res(R.string.lz_setvm_mode_body_preference_unavailable, arrayOf(selectedTitle))
         selectedMode == PrismMode.Shizuku -> res(R.string.lz_setvm_mode_body_shizuku, emptyArray())
         selectedMode == PrismMode.Root -> res(R.string.lz_setvm_mode_body_root, emptyArray())
         else -> res(R.string.lz_setvm_mode_body_normal, emptyArray())
     }
     val level = when {
         !profileOwner -> PrismLevel.Error
-        !preferredReady -> PrismLevel.Warn
+        preferredReady == false -> PrismLevel.Warn
         else -> PrismLevel.Ok
     }
 
@@ -157,19 +204,19 @@ internal fun mapSettingsUiModel(
         profileOwnerReady = profileOwner,
         normalMode = SettingsModeRow(
             title = modeState.normal.title,
-            summary = modeState.normal.summary,
+            unavailable = modeState.normal.unavailable,
             statusLabel = modeState.normal.status,
             isActive = selectedMode == PrismMode.Normal,
         ),
         shizukuAdbMode = SettingsModeRow(
             title = modeState.shizukuAdb.title,
-            summary = modeState.shizukuAdb.summary,
+            unavailable = modeState.shizukuAdb.unavailable,
             statusLabel = modeState.shizukuAdb.status,
             isActive = selectedMode == PrismMode.Shizuku,
         ),
         rootMode = SettingsModeRow(
             title = modeState.root.title,
-            summary = modeState.root.summary,
+            unavailable = modeState.root.unavailable,
             statusLabel = modeState.root.status,
             isActive = selectedMode == PrismMode.Root,
         ),
@@ -184,40 +231,91 @@ internal fun mapSettingsUiModel(
         } else {
             res(R.string.lz_set_create_summary, emptyArray())
         },
-        spaceActionNeedsConfirmation = profileOwner,
-        surplusProfileIds = surplusProfileIds,
     )
 }
 
 /**
- * Surplus profiles are a parent-side ownership fact: inside the managed profile there is nothing
- * to look up (and the owner-user accessor asserts in debug builds), so the lookup is not called.
- * Real lookup failures degrade to no row.
+ * The space catalogue is a parent-side fact: inside the managed profile there is nothing to look up
+ * (and the owner-user accessors assert in debug builds), so the lookup is not called. Real lookup
+ * failures degrade to no rows.
  */
-internal fun settingsSurplusProfileIds(
+internal fun <T> parentSideSpaces(
     isParentProfile: Boolean,
-    lookup: () -> List<Int>,
+    lookup: () -> List<T>,
     onFailure: (Throwable) -> Unit = {},
-): List<Int> {
+): List<T> {
     if (!isParentProfile) return emptyList()
     return runCatching(lookup).onFailure(onFailure).getOrDefault(emptyList())
+}
+
+/** One leftover or other space row of the Settings space section. */
+data class KnownSpaceRow(
+    val userId: Int,
+    val category: SpaceCategory,
+    val title: String,
+    val summary: String,
+    /** A leftover in the deletable scope: it gets a clean-up button (the deletion plan decides how). */
+    val cleanable: Boolean,
+)
+
+/** Leftover and other rows; facts are stated as known, an unknown fact is said to be unknown. */
+internal fun spaceRows(
+    catalog: List<KnownSpace>,
+    mode: PrismMode,
+    prismPackage: String,
+    res: StringResolver,
+    appLabel: (String) -> String,
+): List<KnownSpaceRow> = catalog.filter { it.category != SpaceCategory.Mine }.map { space ->
+    fun text(id: Int, vararg args: Any) = res(id, args)
+    val owner = space.owner
+    val facts = buildList {
+        if (space.category == SpaceCategory.Other) add(text(spaceKindLabel(space.kind)))
+        add(when {
+            owner is OwnerFact.Package && owner.packageName == prismPackage -> text(R.string.lz_space_fact_owner_prism)
+            owner is OwnerFact.Package -> text(R.string.lz_space_fact_owner_app, appLabel(owner.packageName))
+            owner == OwnerFact.None -> text(R.string.lz_space_fact_owner_none)
+            else -> text(R.string.lz_space_fact_owner_unknown)
+        })
+        if (space.disabled == true) add(text(R.string.lz_space_fact_disabled))
+        if (space.partial) add(text(R.string.lz_space_fact_partial))
+        if (!space.visible) add(text(R.string.lz_space_fact_invisible))
+        if (space.category == SpaceCategory.Leftover && space.prismInstalled == true) add(text(R.string.lz_space_fact_prism_installed))
+    }
+    val hint = when {
+        space.category == SpaceCategory.Leftover -> R.string.lz_set_leftover_hint
+        space.kind == UserKind.Managed && owner is OwnerFact.Package && owner.packageName != prismPackage -> R.string.lz_set_other_owned_hint
+        else -> R.string.lz_set_other_readonly_hint
+    }
+    KnownSpaceRow(
+        userId = space.userId,
+        category = space.category,
+        title = text(if (space.category == SpaceCategory.Leftover) R.string.lz_set_leftover_title else R.string.lz_set_other_title, space.userId),
+        summary = facts.joinToString(" · ") + "\n" + text(hint),
+        cleanable = space.category == SpaceCategory.Leftover && planDeletion(space, mode) != DeletionPlan.NotOffered,
+    )
+}
+
+private fun spaceKindLabel(kind: UserKind): Int = when (kind) {
+    UserKind.Managed -> R.string.lz_space_kind_managed
+    UserKind.Clone -> R.string.lz_space_kind_clone
+    UserKind.Private -> R.string.lz_space_kind_private
+    UserKind.OtherProfile -> R.string.lz_space_kind_other_profile
+    UserKind.FullUser -> R.string.lz_space_kind_full
+    UserKind.Unknown -> R.string.lz_space_kind_unknown
 }
 
 // ---------------------------------------------------------------------------
 // ViewModel backing the Settings screen.
 // ---------------------------------------------------------------------------
 
-private const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
-private const val SHIZUKU_PERMISSION_REQUEST = 1601
-private const val REPAIR_CONVERGENCE_WAIT_MS = 15_000L
-private const val REPAIR_CONVERGENCE_POLL_MS = 500L
 private const val PRISM_PROBE_PACKAGE = "com.yzddmr6.prismprobe"
-private const val BYTES_PER_MB = 1024L * 1024L
+private const val PRISM_PROBE_NAME = "PrismProbe"
+private const val SUSPEND_OPERATION = "space.set_all_frozen"
+private const val DELETE_OPERATION = "space.delete"
 
 class SettingsViewModel(app: Application) : AndroidViewModel(app) {
 
     private val spaceRepo: SpaceRepository by lazy { SpaceRepositoryProvider.get(getApplication()) }
-    private val bridgeHealthRepo: BridgeHealthRepository by lazy { BridgeHealthRepository(getApplication()) }
     private val stateRepo: SpaceStateRepository by lazy { SpaceStateRepository(getApplication()) }
     private val capRepo: CapabilityRepository by lazy { CapabilityRepositoryProvider.get(getApplication()) }
 
@@ -236,38 +334,65 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     /** 空间占用概览 one-liner; separate from [uiState] so it cannot be lost to a render race. */
     val overview: StateFlow<String?> = _overview
 
-    private val _uiState = MutableStateFlow<SettingsUiModel?>(null)
-    val uiState: StateFlow<SettingsUiModel?> = _uiState
-
-    // Selected mode is owned by CapabilityRepository and shared with Home.
+    // Selected mode is owned by CapabilityRepository and shared with Home: the one source of the user's choice.
     val selectedMode: StateFlow<PrismMode> get() = capRepo.selectedMode
 
-    init {
-        viewModelScope.launch {
-            stateRepo.state.collectLatest { snapshot ->
-                when (snapshot) {
-                    SpaceSnapshot.Loading -> _uiState.value = null
-                    is SpaceSnapshot.Failed -> {
-                        _uiState.value = withContext(Dispatchers.IO) { buildUnavailableUiModel(snapshot) }
-                    }
-                    is SpaceSnapshot.Loaded -> {
-                        _uiState.value = withContext(Dispatchers.IO) { buildUiModel(snapshot.state) }
-                    }
-                }
+    /**
+     * The fact part: derived from the space state source, the dual space's package changes, the
+     * selected mode and capability re-checks, built off-main by mapLatest (an older, slower build can
+     * never land after a newer one). It never carries an interaction field.
+     */
+    private val capabilityChecks = MutableStateFlow(0)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val facts: StateFlow<SettingsUiModel?> = combine(
+        stateRepo.state, capRepo.selectedMode, packageChanges(spaceRepo), capabilityChecks,
+    ) { snapshot, _, _, _ -> snapshot }
+        .transformLatest { snapshot ->
+            suspend fun build() = when (snapshot) {
+                SpaceSnapshot.Loading -> null
+                is SpaceSnapshot.Failed -> withContext(Dispatchers.IO) { buildUnavailableUiModel(snapshot) }
+                is SpaceSnapshot.Loaded -> withContext(Dispatchers.IO) { buildUiModel(snapshot.state) }
+            }
+            emit(build())
+            // A Root check is valid only until it lapses: at that moment the facts are rebuilt (shown
+            // as not checked), not left saying "enabled" until the next unrelated refresh.
+            capRepo.runtimeSnapshot().rootReadinessLapsesInMs?.let { lapse ->
+                delay(lapse.coerceAtLeast(0) + 50)
+                emit(build())
             }
         }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    /** The interaction part: each written only by the user-action methods and their direct follow-ups. */
+    private val deletion = MutableStateFlow(DeletionFlow.Idle)
+    private val inventoryRunning = MutableStateFlow(false)
+    private var deletionPlanning: Job? = null
+    private var deletionRequests = 0L
+    private var spaceFreezing: Job? = null
+
+    val uiState: StateFlow<SettingsUiModel?> = combine(facts, capRepo.selectedMode, deletion, inventoryRunning) {
+            model, mode, flow, inventory ->
+        model?.withSelectedMode(mode)?.copy(
+            deletionPrompt = flow.prompt, deleteFinalStep = flow.finalStep, deleting = flow.deleting,
+            inventoryRunning = inventory,
+        )
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    private fun onDeletion(event: DeletionEvent) {
+        val before = deletion.value
+        val after = before.reduce(event)
+        deletion.value = after
+        if (before != after) DiagnosticLog.i(TAG, "delete flow event=${event.javaClass.simpleName} prompt=${after.prompt?.route} final=${after.finalStep} deleting=${after.deleting} planning=${after.planning}")
     }
 
     // ---------------------------------------------------------------------------
     // Capability refresh
     // ---------------------------------------------------------------------------
 
+    /** Re-check capabilities and ask the state source for fresh facts; the facts flow re-renders. */
     fun refreshCapabilities() {
-        viewModelScope.launch {
-            stateRepo.refresh("settings_explicit")
-            val state = (stateRepo.state.value as? SpaceSnapshot.Loaded)?.state ?: return@launch
-            _uiState.value = withContext(Dispatchers.IO) { buildUiModel(state) }
-        }
+        capabilityChecks.update { it + 1 }
+        stateRepo.requestFromScreen("settings")
     }
 
     // ---------------------------------------------------------------------------
@@ -281,14 +406,7 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
      *   Refresh → refreshCapabilities()
      */
     fun handleShizukuAction() {
-        val available = isShizukuAvailable()
-        val authorized = isShizukuAuthorized()
-        val action = SettingsActionPlanner.shizukuAction(available, authorized)
-        when (action) {
-            com.yzddmr6.prismspace.prism.model.ShizukuSettingsAction.OpenManager -> openShizukuManager()
-            com.yzddmr6.prismspace.prism.model.ShizukuSettingsAction.RequestPermission -> requestShizukuPermission()
-            com.yzddmr6.prismspace.prism.model.ShizukuSettingsAction.Refresh -> refreshCapabilities()
-        }
+        if (openShizukuEntry(getApplication()) == com.yzddmr6.prismspace.prism.model.ShizukuSettingsAction.Refresh) refreshCapabilities()
     }
 
     // ---------------------------------------------------------------------------
@@ -312,42 +430,46 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
             capRepo.setSelectedMode(PrismMode.Shizuku)
             setFeedback(str(R.string.lz_setvm_shizuku_connected), isError = false)
             refreshCapabilities()
+        } else if (isShizukuAvailable()) {
+            // Running but not authorized: the 「Shizuku 模式」 tap names its channel, so the permission
+            // request is awaited and a grant selects the mode at once (no second tap).
+            viewModelScope.launch {
+                val resolution = PrivilegedExecutorProvider.get(getApplication())
+                    .resolve(ChannelSource.Button(PrivilegedTransport.SHIZUKU))
+                if (resolution is PrivilegedResolution.Ready) {
+                    capRepo.setSelectedMode(PrismMode.Shizuku)
+                    setFeedback(str(R.string.lz_setvm_shizuku_connected), isError = false)
+                } else {
+                    val reason = (resolution as? PrivilegedResolution.Unavailable)?.reason?.failure ?: FailureReason.ShizukuNotAuthorized
+                    reportFailure(Failure(reason, "settings.request_shizuku_permission", "resolution=$resolution"))
+                }
+                refreshCapabilities()
+            }
         } else {
-            // The mode sheet is the user-facing Shizuku setup entry. Merely re-checking
-            // permission here leaves the documented authorization flow unreachable.
+            // Not running: the mode sheet is the user-facing Shizuku setup entry (opens the manager).
             handleShizukuAction()
         }
         return authorized
     }
 
     // ---------------------------------------------------------------------------
-    // Root detection/request flow.
-    // For detection: runs Shell.SU.run("id") — same libsuperuser Shell pattern.
-    // If root grant succeeds, reports availability; if not, reports unavailable.
-    // (The codebase has no stored root-enable toggle; this detects/requests root.)
+    // Root detection/request flow: the 「授权 Root」 button names its channel, so it resolves su
+    // through the single privileged entry (the one Root criterion; readiness is updated there).
     // ---------------------------------------------------------------------------
     // If root is granted, set selected mode to Root via CapabilityRepository + success feedback;
     // otherwise keeps current mode + error feedback. Never marks Root active unless granted.
     fun requestRoot() {
         viewModelScope.launch {
             setFeedback(str(R.string.lz_setvm_root_requesting), isError = false)
-            val result = withContext(Dispatchers.IO) {
-                try {
-                    // libsuperuser returns stdout only when su execution was granted.
-                    val out = Shell.SU.run("id")
-                    out != null && out.isNotEmpty()
-                } catch (e: Exception) {
-                    false
-                }
-            }
-            if (result) {
-                capRepo.markRootReady()
+            val resolution = PrivilegedExecutorProvider.get(getApplication())
+                .resolve(ChannelSource.Button(PrivilegedTransport.SU))
+            if (resolution is PrivilegedResolution.Ready) {
                 capRepo.setSelectedMode(PrismMode.Root)
                 setFeedback(str(R.string.lz_setvm_root_granted), isError = false)
             } else {
-                capRepo.markRootUnavailable()
                 // Keep current mode unchanged — do NOT switch to Root on failure
-                setFeedback(str(R.string.lz_setvm_root_denied), isError = true)
+                val reason = (resolution as? PrivilegedResolution.Unavailable)?.reason?.failure ?: FailureReason.RootDenied
+                reportFailure(Failure(reason, "settings.request_root", "resolution=$resolution"))
             }
             refreshCapabilities()
         }
@@ -358,7 +480,9 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     // The package list is sourced via SpaceRepository.
     // ---------------------------------------------------------------------------
     fun suspendSpace(suspend: Boolean) {
-        viewModelScope.launch {
+        // Not re-entrant: a second toggle while one runs does nothing (it would act on every clone twice).
+        if (spaceFreezing?.isActive == true) return
+        spaceFreezing = viewModelScope.launch {
             val context: Context = getApplication()
             val result: SuspendResult = withContext(Dispatchers.IO) {
                 try {
@@ -371,7 +495,10 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
                     val self = context.packageName
                     // Operate on the user's 分身 only — same definition as the Space tab / count:
                     // third-party clones plus system apps the profile policy enables by choice.
-                    val apps = spaceRepo.installedApps(dual)
+                    // Only a complete list defines the scope: a fallback would leave clones out and still report success.
+                    val snapshot = spaceRepo.appsSnapshot(dual)
+                    if (!snapshot.complete) return@withContext SuspendResult.ListIncomplete
+                    val apps = snapshot.apps
                         .filter { it.countsAsUserClone(self) }
                         .toList()
                     if (apps.isEmpty()) return@withContext SuspendResult.NoApps
@@ -379,12 +506,12 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
                     // keeping badges and recovery behavior consistent.
                     val failed = PrismAppControl.setSpaceFrozen(apps, suspend)
                     when {
-                        failed == null -> SuspendResult.NoSpace          // profile not ready
+                        failed == null -> SuspendResult.Reported         // the bridge failure is already presented
                         failed.isEmpty() -> SuspendResult.Ok
                         failed.size >= apps.size -> SuspendResult.AllFail  // nothing succeeded
                         else -> SuspendResult.PartialFail(failed.size)
                     }
-                } catch (e: Exception) { SuspendResult.Error(e.message ?: e.javaClass.simpleName) }
+                } catch (e: Exception) { SuspendResult.Error(e.failureDetail()) }
             }
             when (result) {
                 SuspendResult.Ok -> {
@@ -394,21 +521,22 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
                         isError = false,
                     )
                 }
-                SuspendResult.NoSpace -> setFeedback(
-                    str(R.string.lz_setvm_space_not_ready), isError = true)
+                SuspendResult.NoSpace -> reportFailure(Failure(FailureReason.SpaceMissing, SUSPEND_OPERATION))
+                SuspendResult.Reported -> Unit
+                SuspendResult.ListIncomplete -> reportFailure(Failure(FailureReason.SpaceStateUnknown, SUSPEND_OPERATION, "clone list incomplete suspend=$suspend"))
+                // Nothing to act on is not a failure.
                 SuspendResult.NoApps -> setFeedback(
                     if (suspend) str(R.string.lz_setvm_no_apps_to_suspend)
-                    else str(R.string.lz_setvm_no_apps_to_resume), isError = true)
-                // All failed → explain the cause + prerequisite (not a vague "partially failed").
-                SuspendResult.AllFail -> setFeedback(
-                    if (suspend) str(R.string.lz_setvm_all_fail_freeze)
-                    else str(R.string.lz_setvm_all_fail_unfreeze), isError = true)
+                    else str(R.string.lz_setvm_no_apps_to_resume), isError = false)
+                // The device policy refused every clone.
+                SuspendResult.AllFail -> reportFailure(
+                    Failure(FailureReason.FreezeRejectedBySystem, SUSPEND_OPERATION, "all clones refused suspend=$suspend"),
+                    subject = str(R.string.lz_setvm_subject_all_clones),
+                )
                 is SuspendResult.PartialFail -> setFeedback(
                     if (suspend) str(R.string.lz_setvm_partial_fail_suspend, result.count)
                     else str(R.string.lz_setvm_partial_fail_resume, result.count), isError = true)
-                is SuspendResult.Error -> setFeedback(
-                    if (suspend) str(R.string.lz_setvm_suspend_failed, result.detail)
-                    else str(R.string.lz_setvm_resume_failed, result.detail), isError = true)
+                is SuspendResult.Error -> reportFailure(Failure(FailureReason.Unexpected, SUSPEND_OPERATION, result.detail))
             }
             refreshCapabilities()
         }
@@ -417,194 +545,158 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     private sealed class SuspendResult {
         object Ok : SuspendResult()
         object NoSpace : SuspendResult()
+        object Reported : SuspendResult()
         object NoApps : SuspendResult()
+        /** The space's list could not be read completely: nothing was performed. */
+        object ListIncomplete : SuspendResult()
         object AllFail : SuspendResult()
         data class PartialFail(val count: Int) : SuspendResult()
         data class Error(val detail: String) : SuspendResult()
     }
 
     // ---------------------------------------------------------------------------
-    // Create/repair entry point. When the profile is absent, this opens the normal setup
-    // wizard. When it exists but is paused/locked, it asks Android to bring that profile back.
+    // The space section: the primary action, the inventory and the deletion ladder.
     // ---------------------------------------------------------------------------
-    fun repairSpace(context: Context, activationOnly: Boolean = false) {
+
+
+    /** The "my dual space" row: the shared executor runs the primary action of the fresh state. */
+    fun runPrimaryAction(context: Context) {
+        SpaceActionRunner.run(context, facts.value?.spaceAction)
+    }
+
+    /** 「检查全部空间」: only on this tap, in Root / Shizuku mode, through the selected mode's channel. */
+    fun checkAllSpaces() {
+        val current = facts.value ?: return
+        if (inventoryRunning.value || !current.inventoryOffered) return
+        inventoryRunning.value = true
         viewModelScope.launch {
-            val appContext = context.applicationContext
-            if (!stateRepo.refresh("settings_repair")) {
-                setFeedback(str(R.string.lz_setvm_state_refresh_failed), isError = true)
-                return@launch
-            }
-            val plan = withContext(Dispatchers.IO) {
-                val initial = (stateRepo.state.value as? SpaceSnapshot.Loaded)?.state
-                    ?: return@withContext null
-                if (initial is SpaceState.HalfProvisioned || initial is SpaceState.BridgeDown) {
-                    initial.userId?.let(UserHandles::of)?.let { profile ->
-                        runCatching { bridgeHealthRepo.refreshHealth(profile) }
-                            .onFailure { DiagnosticLog.w(TAG, "refresh bridge health before repair failed", it) }
-                    }
-                }
-                if (!stateRepo.refresh("settings_repair_health")) return@withContext null
-                (stateRepo.state.value as? SpaceSnapshot.Loaded)?.state?.let(::recoveryPlan)
-            }
-            if (plan == null) {
-                setFeedback(str(R.string.lz_setvm_state_refresh_failed), isError = true)
-                return@launch
-            }
-            DiagnosticLog.i(TAG, "settings repair plan=$plan activationOnly=$activationOnly")
-            // A home-page resume request must not turn into setup or policy repair if facts
-            // changed while navigating. Those operations retain their explicit settings entry.
-            if (activationOnly && plan !is SpaceRecoveryPlan.Activate &&
-                plan !is SpaceRecoveryPlan.OpenProfileUnlock && plan !is SpaceRecoveryPlan.AlreadyReady) {
-                refreshCapabilities()
-                return@launch
-            }
-            when (plan) {
-                SpaceRecoveryPlan.StartSetup -> {
-                    setFeedback(str(R.string.lz_setvm_opening_setup), isError = false)
-                    SetupFlow.open(context)
-                }
-				is SpaceRecoveryPlan.Activate -> {
-					// Android answers this with its own "要开启工作资料吗?" dialog; the user has to
-					// tap 开启, so say so instead of showing a spinner that outlives their reaction.
-					setFeedback(str(R.string.lz_setvm_confirm_work_profile_prompt), isError = false)
-					val profile = UserHandles.of(plan.userId)
-					val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-						runCatching { Users.requestQuietModeDisabled(context, profile) }
-							.onFailure { DiagnosticLog.e(TAG, "profile activation failed", it) }
-							.getOrDefault(false)
-					} else {
-						false
-					}
-                    if (ok) {
-                        setFeedback(str(R.string.lz_setvm_space_resumed), isError = false)
-                    } else if (Users.isProfileQuietModeEnabled(context, profile)) {
-                        // Quiet mode is a system switch ("工作应用"): a normal app cannot lift it, so
-                        // point at the switch that can instead of reporting a bare failure.
-                        setFeedback(str(R.string.lz_setvm_space_paused_system_toggle), isError = true)
-                    } else if (Users.isProfileAvailable(context, profile) && !Users.isProfileUnlocked(context, profile)) {
-                        // Started but CE-locked: this ROM cannot clear it without a reboot, so say so
-                        // instead of blaming the activation request.
-                        setFeedback(str(R.string.lz_setvm_unlock_needs_reboot), isError = true)
-                    } else {
-                        setFeedback(str(R.string.lz_setvm_repair_failed, str(R.string.lz_setvm_profile_activation_failed)), isError = true)
-                    }
-                    refreshCapabilities()
-                }
-                is SpaceRecoveryPlan.ActivateThenOpenEntry -> {
-                    setFeedback(str(R.string.lz_setvm_repairing), isError = false)
-                    val profile = UserHandles.of(plan.userId)
-                    val active = Users.isProfileAvailable(context, profile) ||
-                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-                            runCatching { Users.requestQuietModeDisabled(context, profile) }.getOrDefault(false))
-                    when {
-                        !active -> setFeedback(
-                            str(R.string.lz_setvm_repair_failed, str(R.string.lz_setvm_profile_activation_failed)),
-                            isError = true,
+            try {
+                when (val result = SpaceInventoryReader.read(getApplication())) {
+                    is InventoryResult.Read -> {
+                        // The summary counts the catalogue of a classification that includes the new owner facts.
+                        stateRepo.refresh("inventory")
+                        val catalog = withContext(Dispatchers.IO) { currentSpaceCatalog(getApplication()) }
+                        setFeedback(
+                            str(R.string.lz_set_inventory_done,
+                                catalog.count { it.category == SpaceCategory.Leftover },
+                                catalog.count { it.category == SpaceCategory.Other }),
+                            isError = false,
                         )
-                        ProfileEntryLauncher.isEnabled(context, profile) -> {
-                            val opened = ProfileEntryLauncher.start(context, profile)
-                            setFeedback(
-                                if (opened) str(R.string.lz_setvm_bridge_repair_opened_profile)
-                                else str(R.string.lz_setvm_incomplete_cannot_auto_repair),
-                                isError = !opened,
-                            )
-                        }
-                        else -> {
-                            // Entry disabled ⟺ profile-side provisioning never ran, so opening the
-                            // entry is guaranteed to fail and the bridge is down by definition.
-                            // Drive convergence through the always-on trampoline instead.
-                            val triggered = ProfileEntryLauncher.startConvergence(context, profile)
-                            DiagnosticLog.i(TAG, "settings repair convergence trigger user=${plan.userId} triggered=$triggered")
-                            if (triggered) {
-                                // Bounded convergence wait; refreshCapabilities() afterwards
-                                // carries the final state either way.
-                                val deadline = SystemClock.elapsedRealtime() + REPAIR_CONVERGENCE_WAIT_MS
-                                while (SystemClock.elapsedRealtime() < deadline) {
-                                    val healthy = runCatching {
-                                        stateRepo.refresh("settings_repair_convergence") &&
-                                            stateRepo.currentState() is SpaceState.Healthy
-                                    }.getOrDefault(false)
-                                    if (healthy) break
-                                    delay(REPAIR_CONVERGENCE_POLL_MS)
-                                }
-                                setFeedback(str(R.string.lz_setvm_incomplete_repaired), isError = false)
-                            } else {
-                                setFeedback(str(R.string.lz_setvm_incomplete_cannot_auto_repair), isError = true)
-                            }
-                        }
                     }
-                    refreshCapabilities()
+                    is InventoryResult.Failed -> reportFailure(result.failure)
                 }
-                is SpaceRecoveryPlan.OpenProfileUnlock -> {
-                    // The profile entry cannot unlock CE storage (it is direct-boot aware and used to
-                    // crash there). Unlocking is a privileged operation, so ask a privileged shell and
-                    // report honestly when the ROM refuses.
-                    setFeedback(str(R.string.lz_setvm_unlocking_space), isError = false)
-                    val outcome = ProfileUnlocker.unlock(appContext, plan.userId)
-                    DiagnosticLog.i(TAG, "settings unlock plan=${plan} outcome=$outcome")
-                    when (outcome) {
-                        ProfileUnlockOutcome.Unlocked -> {
-                            stateRepo.refresh("settings_unlock")
-                            setFeedback(str(R.string.lz_setvm_space_unlocked), isError = false)
-                        }
-                        ProfileUnlockOutcome.NoPrivilegedShell ->
-                            setFeedback(str(R.string.lz_setvm_unlock_needs_reboot), isError = true)
-                        ProfileUnlockOutcome.StillLocked ->
-                            setFeedback(str(R.string.lz_setvm_unlock_failed_reboot), isError = true)
-                    }
-                    refreshCapabilities()
-                }
-                is SpaceRecoveryPlan.RepairIncrementally -> {
-                    setFeedback(str(R.string.lz_setvm_repairing), isError = false)
-                    val result = withContext(Dispatchers.IO) {
-                        ProfileRecoveryService.repair(appContext, UserHandles.of(plan.userId))
-                    }
-                    val repaired = result is ProfileBridgeResult.Value && result.value == true
-                    setFeedback(
-                        if (repaired) str(R.string.lz_setvm_incomplete_repaired)
-                        else str(R.string.lz_setvm_incomplete_cannot_auto_repair),
-                        isError = !repaired,
-                    )
-                    refreshCapabilities()
-                }
-                is SpaceRecoveryPlan.ReconnectBridge -> {
-                    setFeedback(str(R.string.lz_setvm_bridge_repairing), isError = false)
-                    val opened = ProfileEntryLauncher.start(context, UserHandles.of(plan.userId))
-                    if (opened) {
-                        setFeedback(str(R.string.lz_setvm_bridge_repair_opened_profile), isError = false)
-                    } else {
-                        setFeedback(str(R.string.lz_setvm_repair_failed, str(R.string.lz_setvm_profile_activation_failed)), isError = true)
-                    }
-                    refreshCapabilities()
-                }
-                is SpaceRecoveryPlan.OpenSystemProfileSettings -> {
-                    val manager = stateRepo.profileOwnerPackage(plan.userId)
-                        ?: str(R.string.lz_setvm_orphan_manager_unknown)
-                    DiagnosticLog.w(TAG, "manual profile removal required user=${plan.userId} owner=$manager")
-                    setFeedback(str(R.string.lz_setvm_orphan_profile, manager), isError = true)
-                    (context as? Activity)?.let(PrismSetup::promptManualRemoval)
-                }
-                is SpaceRecoveryPlan.WaitForProvisioning ->
-                    setFeedback(str(R.string.lz_setvm_provisioning_active), isError = false)
-                is SpaceRecoveryPlan.AlreadyReady -> {
-                    setFeedback(str(R.string.lz_setvm_space_already_ready), isError = false)
-                    refreshCapabilities()
-                }
+            } finally {
+                inventoryRunning.value = false
             }
         }
     }
 
     /**
-     * Reboots the device to clear a CE lock this ROM cannot clear at runtime. Only the user can
-     * trigger it (the caller confirms first); without su/Shizuku there is no way to reboot and the
-     * user is told so instead of silently doing nothing.
+     * Starts deleting a space ([userId] null = the dual space): fresh facts, then the plan, and only
+     * then the route's own presentation — the destructive two-step confirmation for routes that
+     * delete on confirmation, the in-space sheet, or the system-settings failure. Out-of-scope
+     * targets get nothing. The planning belongs to this request: dismissing (or leaving the screen)
+     * cancels it, and a plan that still arrives for it is dropped by the flow.
      */
+    fun requestDeletion(userId: Int?, recreateAfter: Boolean = false) {
+        if (deletion.value.deleting) return
+        deletionPlanning?.cancel()
+        val request = ++deletionRequests
+        onDeletion(DeletionEvent.Requested(request))
+        deletionPlanning = viewModelScope.launch {
+            fun stillPlanning() = deletion.value.planning == request
+            if (!stateRepo.refresh("settings_delete_plan")) {
+                if (stillPlanning()) {
+                    onDeletion(DeletionEvent.Dismiss)
+                    reportFailure(Failure(FailureReason.SpaceStateUnknown, DELETE_OPERATION, "refresh failed"))
+                }
+                return@launch
+            }
+            val catalog = withContext(Dispatchers.IO) { currentSpaceCatalog(getApplication()) }
+            if (!stillPlanning()) return@launch
+            val target = catalog.firstOrNull { if (userId == null) it.category == SpaceCategory.Mine else it.userId == userId }
+            if (target == null) {
+                onDeletion(DeletionEvent.Dismiss)
+                reportFailure(Failure(FailureReason.SpaceMissing, DELETE_OPERATION, "no target user=$userId"))
+                return@launch
+            }
+            val plan = planDeletion(target, capRepo.selectedMode.value)
+            DiagnosticLog.i(TAG, "delete plan user=${target.userId} category=${target.category} scope=${target.scope} plan=$plan")
+            when (plan) {
+                DeletionPlan.NotOffered -> onDeletion(DeletionEvent.Dismiss)
+                is DeletionPlan.Use -> if (plan.route == DeletionRoute.SystemSettings) {
+                    onDeletion(DeletionEvent.Dismiss)
+                    reportSystemSettingsRoute(target)
+                } else onDeletion(DeletionEvent.Planned(request, DeletionPrompt(target, plan.route, recreateAfter)))
+            }
+        }
+    }
+
+    private fun reportSystemSettingsRoute(target: KnownSpace) =
+        reportFailure(Failure(FailureReason.DeleteNeedsSystemSettings, DELETE_OPERATION, "route=system_settings scope=${target.scope}", target.userId))
+
+    /** First confirmation accepted: show the final one. */
+    fun continueDeletion() = onDeletion(DeletionEvent.Continue)
+
+    /** Cancelled, dismissed, or the Settings screen left: the prompt (or the plan being computed) is gone for good. */
+    fun dismissDeletion() {
+        deletionPlanning?.cancel()
+        deletionPlanning = null
+        onDeletion(DeletionEvent.Dismiss)
+    }
+
+    /** Route 3: open PrismSpace inside the target space, where the user confirms the deletion. */
+    fun openDeletionInSpace() {
+        val prompt = deletion.value.prompt ?: return
+        dismissDeletion()
+        val opened = ProfileEntryLauncher.start(getApplication(), UserHandles.of(prompt.target.userId))
+        if (!opened) reportFailure(Failure(FailureReason.SpaceEntryUnreachable, DELETE_OPERATION, "route=inside entry did not start", prompt.target.userId))
+    }
+
+    /**
+     * The user confirmed a route that deletes now: the deletion ladder runs from that plan. Success
+     * is reported only after the main space confirmed the user is gone; a route that removed nothing
+     * re-plans into the next applicable route's presentation.
+     */
+    fun deleteDualSpace(activity: Activity?) {
+        val prompt = deletion.value.prompt ?: return
+        onDeletion(DeletionEvent.Confirm)
+        if (!deletion.value.deleting) return
+        viewModelScope.launch {
+            val outcome = try {
+                SpaceDeletionCoordinator.delete(getApplication(), prompt.target, capRepo.selectedMode.value)
+            } catch (error: Throwable) {
+                onDeletion(DeletionEvent.Finished())
+                throw error
+            }
+            (outcome as? DeletionOutcome.InsideSpace)?.previous?.let { reportFailure(it) }
+            (outcome as? DeletionOutcome.SystemSettings)?.previous?.let { reportFailure(it) }
+            // A route that removed nothing hands over to the next route's own presentation.
+            val next = (outcome as? DeletionOutcome.InsideSpace)?.let { prompt.copy(route = DeletionRoute.InsideSpace) }
+            onDeletion(DeletionEvent.Finished(next))
+            when (outcome) {
+                DeletionOutcome.Deleted -> {
+                    // Pending-install markers target a space that no longer exists — clear them so the
+                    // home todo card and the main-space rows stop offering 待安装 for a deleted space.
+                    // (A space deleted outside the app is handled by the entries' space identity.)
+                    if (prompt.target.category == SpaceCategory.Mine) ClonePreparationStore.clear(getApplication())
+                    setFeedback(str(R.string.lz_vm_delete_success), isError = false)
+                    if (prompt.recreateAfter) SetupFlow.open(activity ?: getApplication())
+                }
+                is DeletionOutcome.Failed -> reportFailure(outcome.failure)
+                is DeletionOutcome.InsideSpace -> Unit
+                is DeletionOutcome.SystemSettings -> reportSystemSettingsRoute(prompt.target)
+            }
+            refreshCapabilities()
+        }
+    }
+
     /** Reads the effective cross-space restrictions from the profile (never from a local copy). */
     fun refreshGovernance(context: Context) {
         viewModelScope.launch {
             val userId = Users.profile?.toId() ?: return@launch
             val result = withContext(Dispatchers.IO) { SpaceGovernanceClient.read(context.applicationContext, userId) }
-            val report = (result as? ProfileBridgeResult.Value)?.value ?: return@launch
+            val report = (result as? ShuttleOutcome.Value)?.value ?: return@launch
             _governance.value = GovernanceState(report.effective, report.refused, loaded = true)
             DiagnosticLog.i(TAG, "governance read effective=${report.effective.size}")
         }
@@ -614,12 +706,14 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     fun setGovernance(context: Context, policy: String, enabled: Boolean) {
         viewModelScope.launch {
             val userId = Users.profile?.toId() ?: return@launch
-            val current = _governance.value.effective
+            // Push only the switch the user just moved: sending every policy together made any
+            // policy's refusal look like this switch's failure (the USB restriction, removed in this
+            // fork, always failed and painted all five switches red).
             val result = withContext(Dispatchers.IO) {
-                SpaceGovernanceClient.apply(context.applicationContext, userId, current + (policy to enabled))
+                SpaceGovernanceClient.apply(context.applicationContext, userId, mapOf(policy to enabled))
             }
             when (result) {
-                is ProfileBridgeResult.Value -> {
+                is ShuttleOutcome.Value -> {
                     val report = result.value
                     _governance.value = GovernanceState(
                         effective = report?.effective.orEmpty(),
@@ -638,6 +732,11 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Reboots the device to clear a CE lock this ROM cannot clear at runtime. Only the user can
+     * trigger it (the caller confirms first); without su/Shizuku there is no way to reboot and the
+     * user is told so instead of silently doing nothing.
+     */
     fun rebootForUnlock(context: Context) {
         viewModelScope.launch {
             setFeedback(str(R.string.lz_setvm_rebooting), isError = false)
@@ -645,64 +744,6 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
             DiagnosticLog.i(TAG, "reboot for unlock requested=$requested")
             if (!requested) setFeedback(str(R.string.lz_setvm_reboot_unavailable), isError = true)
         }
-    }
-
-    // Delete is exposed from Settings, but still delegates to the existing space deletion path.
-    fun deleteDualSpace(activity: Activity?) {
-        if (activity == null) {
-            setFeedback(str(R.string.lz_space_delete_target_missing), isError = true)
-            return
-        }
-        val res: StringResolver = prismResolver(getApplication())
-        viewModelScope.launch {
-            setFeedback(res(R.string.lz_vm_deleting_space, emptyArray()), isError = false)
-            if (!stateRepo.refresh("settings_delete_preflight")) {
-                setFeedback(str(R.string.lz_setvm_state_refresh_failed), isError = true)
-                return@launch
-            }
-            val space = withContext(Dispatchers.IO) {
-                val state = (stateRepo.state.value as? SpaceSnapshot.Loaded)?.state
-                    ?: return@withContext null
-                state.userId?.let { userId ->
-                    spaceRepo.dualSpace() ?: PrismSpace(
-                        id = "space_$userId",
-                        userId = userId,
-                        kind = PrismSpaceKind.Dual,
-                        displayName = res(R.string.lz_vm_default_space_name, emptyArray()),
-                    )
-                }
-            }
-            if (space == null) {
-                setFeedback(res(R.string.lz_space_delete_target_missing, emptyArray()), isError = true)
-                refreshCapabilities()
-                return@launch
-            }
-            val result = SpaceDeletionCoordinator.delete(
-                getApplication(),
-                space,
-                capabilities = capRepo,
-            )
-            val fb = provisioningFeedback(result, res)
-            if (result == DeleteSpaceResult.Success) {
-                // Pending-install markers target a space that no longer exists — clear them so the
-                // home todo card and the main-space rows stop offering 待安装 for a deleted space.
-                ClonePreparationStore.clear(getApplication())
-            }
-            setFeedback(fb.message, isError = fb.isError)
-            if (fb.routeToSystemRemoval) {
-                DiagnosticLog.w(TAG, "manual profile removal required after delete user=${space.userId} result=$result")
-                PrismSetup.promptManualRemoval(activity)
-            }
-            refreshCapabilities()
-        }
-    }
-
-    /** Surplus profiles are never removed in-app: only the existing system removal guidance. */
-    fun openSurplusProfileRemoval(activity: Activity?) {
-        val ids = _uiState.value?.surplusProfileIds.orEmpty()
-        DiagnosticLog.i(TAG, "surplus profile removal guidance users=$ids opened=${activity != null}")
-        activity ?: return
-        PrismSetup.promptManualRemoval(activity, R.string.lz_set_surplus_profiles_removal_message)
     }
 
     /** 空间占用概览: counts + storage + running process count (privileged where required). */
@@ -724,15 +765,15 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     fun exportConfig(context: Context) {
         viewModelScope.launch {
             val json = withContext(Dispatchers.IO) { SpaceConfigBackup.export(context.applicationContext) }
-            val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+            val intent = Intent(Intent.ACTION_SEND).apply {
                 type = "application/json"
-                putExtra(android.content.Intent.EXTRA_TEXT, json)
-                putExtra(android.content.Intent.EXTRA_SUBJECT, str(R.string.lz_set_backup_subject))
+                putExtra(Intent.EXTRA_TEXT, json)
+                putExtra(Intent.EXTRA_SUBJECT, str(R.string.lz_set_backup_subject))
             }
             runCatching {
                 context.startActivity(
-                    android.content.Intent.createChooser(intent, str(R.string.lz_set_backup_title))
-                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    Intent.createChooser(intent, str(R.string.lz_set_backup_title))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 )
             }.onFailure { setFeedback(str(R.string.lz_set_backup_failed), isError = true) }
             DiagnosticLog.i(TAG, "config export shared")
@@ -763,24 +804,9 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
 
     fun exportLogs(context: Context) {
         viewModelScope.launch {
-            setFeedback(str(R.string.lz_setvm_sharing_report), isError = false)
-            try {
-                val (fileName, intent) = DiagnosticsExporter.buildShare(
-                    context,
-                    subject = str(R.string.lz_setvm_report_subject),
-                    attachedText = { name -> str(R.string.lz_setvm_report_attached, name) },
-                )
-                DiagnosticsExporter.launchShare(context, str(R.string.lz_setvm_report_subject), intent)
-                DiagnosticLog.i(TAG, "diagnostic export share sheet opened file=$fileName")
-            } catch (e: Exception) {
-                DiagnosticLog.e(TAG, "diagnostic export failed", e)
-                setFeedback(str(R.string.lz_setvm_export_failed, e.message ?: e.javaClass.simpleName), isError = true)
-            }
+            shareDiagnostics(context)?.let { reportFailure(it, retry = { exportLogs(getApplication()) }) }
         }
     }
-
-    // Alias retained for existing callers.
-    fun exportDiagnostics(context: Context) = exportLogs(context)
 
     // ---------------------------------------------------------------------------
     // PrismProbe launcher.
@@ -789,28 +815,14 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     fun runProbe(context: Context) {
         val intent = context.packageManager.getLaunchIntentForPackage(PRISM_PROBE_PACKAGE)
         if (intent == null) {
-            setFeedback(str(R.string.lz_setvm_probe_not_installed), isError = true)
+            reportFailure(Failure(FailureReason.ExternalAppUnavailable, "settings.open_probe", "not installed"), subject = PRISM_PROBE_NAME)
             return
         }
         try {
             context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         } catch (e: RuntimeException) {
-            setFeedback(str(R.string.lz_setvm_probe_open_failed, e.message ?: e.javaClass.simpleName), isError = true)
+            reportFailure(Failure(FailureReason.ExternalAppUnavailable, "settings.open_probe", e.failureDetail()), subject = PRISM_PROBE_NAME)
         }
-    }
-
-    // ---------------------------------------------------------------------------
-    // One-shot performance snapshot. No background polling.
-    // ---------------------------------------------------------------------------
-
-    fun performanceSnapshot() {
-        val runtime = Runtime.getRuntime()
-        val usedMb = (runtime.totalMemory() - runtime.freeMemory()) / BYTES_PER_MB
-        val maxMb = runtime.maxMemory() / BYTES_PER_MB
-        val threads = Thread.activeCount()
-        val cores = runtime.availableProcessors()
-        val msg = str(R.string.lz_setvm_perf_snapshot, usedMb, maxMb, threads, cores)
-        setFeedback(msg, isError = false)
     }
 
     // ---------------------------------------------------------------------------
@@ -824,8 +836,9 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         val runtime = capRepo.runtimeSnapshot()
         val shizukuAuthorized = runtime.shizukuReady
         val profileOwner = presentation.hasProfile && presentation.kind != SpacePresentationKind.Orphan
-        DiagnosticLog.d(
+        DiagnosticLog.onChange(
             TAG,
+            "settings_state",
             "settings state profile=${Users.profile?.toId() ?: Users.NULL_ID} " +
                 "profileOwner=$profileOwner state=$spaceState " +
                 "shizukuAvailable=$shizukuAvailable shizukuAuthorized=$shizukuAuthorized",
@@ -847,61 +860,47 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
             res = prismResolver(context),
         )
 
-        // Settings-local capability detection for mode-status display.
-        // Home shows the configured mode via CapabilityRepository.
-        val capabilityState = CapabilityService().buildState(
-            profileOwner = profileOwner,
-            shizukuReady = shizukuAuthorized,
-            adbReady = false,
-            rootDetected = runtime.rootReady,
-            rootEnabled = runtime.rootReady && runtime.preferredMode == PrismMode.Root,
-        )
-
-        val current = _uiState.value
         // Pass the configured mode so isActive always reflects the user's choice.
         val result = mapSettingsUiModel(
             profileOwner = profileOwner,
             shizukuAuthorized = shizukuAuthorized,
             modeState = modeState,
-            capabilityState = capabilityState,
+            runtime = runtime,
             selectedMode = runtime.preferredMode,
             res = prismResolver(getApplication()),
-            surplusProfileIds = settingsSurplusProfileIds(
-                isParentProfile = Users.isParentProfile(),
-                lookup = { Users.getSurplusProfiles().map { it.toId() } },
-                onFailure = { DiagnosticLog.w(TAG, "surplus profile lookup failed", it) },
-            ),
         )
         val freezeState = observeSpaceFreezeState(context, presentation.kind)
+        val mode = capRepo.selectedMode.value
+        val catalog = parentSideSpaces(
+            isParentProfile = Users.isParentProfile(),
+            lookup = { currentSpaceCatalog(context) },
+            onFailure = { DiagnosticLog.w(TAG, "space catalogue unavailable", it) },
+        )
         val spaceAction = settingsSpaceAction(
-            presentation.kind,
-            presentation.bridgeCause,
+            presentation,
             prismResolver(context),
             isMiui = com.yzddmr6.prismspace.util.RomVariants.isMiui(),
+            primary = catalog.firstOrNull { it.category == SpaceCategory.Mine },
+            appLabel = { ownerAppLabel(context, it) },
         )
         val dual = spaceRepo.dualSpace()
         val usability = dual?.let { spaceRepo.usabilityOf(it) } ?: SpaceUsability.NotProvisioned
-        val cloneCount = runCatching {
-            val self = context.packageName
-            spaceRepo.dualSpaces().sumOf { d ->
-                runCatching {
-                    // Same counting rule as Home: user apps and system apps enabled by choice.
-                    spaceRepo.installedApps(d).count { app ->
-                        app.shouldShowAsEnabled() && app.countsAsUserClone(self)
-                    }
-                }.getOrElse { 0 }
-            }
-        }.getOrElse { 0 }
+        // The same 分身 rule as Home; known only while the space's package list can be read (usable),
+        // otherwise the list is empty for lack of access, not for lack of clones.
+        val cloneCount = if (dual == null || usability != SpaceUsability.Usable) null else runCatching {
+            spaceRepo.appsSnapshot(dual).takeIf { it.complete }?.apps?.count { it.isCountedClone(context.packageName) }
+        }.getOrNull()
         return result.copy(
-            feedbackMessage = current?.feedbackMessage,
-            feedbackIsError = current?.feedbackIsError ?: false,
             spaceFreezeState = freezeState,
             spaceUsability = usability,
             cloneCount = cloneCount,
+            spaceAction = spaceAction.action,
             spaceActionTitle = spaceAction.title,
             spaceActionSummary = spaceAction.summary,
-            spaceActionNeedsConfirmation = spaceAction.needsConfirmation,
             spaceActionEnabled = spaceAction.enabled,
+            otherSpaces = spaceRows(catalog, mode, Modules.MODULE_ENGINE, prismResolver(context)) { ownerAppLabel(context, it) },
+            inventoryOffered = mode != PrismMode.Normal,
+            primaryDeletion = catalog.firstOrNull { it.category == SpaceCategory.Mine }?.let { planDeletion(it, mode) } ?: DeletionPlan.NotOffered,
         )
     }
 
@@ -910,7 +909,9 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         return runCatching {
             val dual = spaceRepo.dualSpace() ?: return@runCatching SpaceFreezeState.Unknown
             val self = context.packageName
-            val facts = spaceRepo.installedApps(dual)
+            val snapshot = spaceRepo.appsSnapshot(dual)
+            if (!snapshot.complete) return@runCatching SpaceFreezeState.Unknown
+            val facts = snapshot.apps
                 .filter { it.countsAsUserClone(self) }
                 .map { AppFreezeFact(it.isHidden, it.isSuspended) }
             aggregateSpaceFreeze(facts)
@@ -928,66 +929,29 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
             level = PrismLevel.Neutral,
             profileOwnerReady = false,
             spaceFreezeState = SpaceFreezeState.Unknown,
+            spaceAction = SpaceAction.Retry,
             spaceActionTitle = str(R.string.lz_set_state_unavailable_title),
-            spaceActionSummary = str(R.string.lz_set_state_unavailable_summary),
-            spaceActionNeedsConfirmation = false,
-            spaceActionEnabled = false,
+            spaceActionSummary = str(R.string.lz_set_retry_summary),
+            spaceActionEnabled = true,
+            primaryDeletion = DeletionPlan.NotOffered,
         )
-    }
-
-    // Launch the Shizuku manager if installed.
-    private fun openShizukuManager() {
-        val context: Context = getApplication()
-        val intent = context.packageManager.getLaunchIntentForPackage(SHIZUKU_PACKAGE)
-        if (intent == null) {
-            setFeedback(str(R.string.lz_setvm_shizuku_not_installed), isError = true)
-            return
-        }
-        try {
-            context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        } catch (_: android.content.ActivityNotFoundException) {
-            setFeedback(str(R.string.lz_setvm_shizuku_open_failed), isError = true)
-        }
-    }
-
-    // Request Shizuku permission in-process.
-    private fun requestShizukuPermission() {
-        try {
-            Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST)
-            setFeedback(str(R.string.lz_setvm_shizuku_permission_requested), isError = false)
-        } catch (e: RuntimeException) {
-            setFeedback(str(R.string.lz_setvm_shizuku_permission_failed, e.message ?: e.javaClass.simpleName), isError = true)
-        }
-    }
-
-    /** Clears the feedback message after it has been shown (called by the UI layer). */
-    fun clearFeedback() {
-        val current = _uiState.value ?: return
-        _uiState.value = current.copy(feedbackMessage = null, feedbackIsError = false)
     }
 
     /** Locale-aware string resolution following the user's in-app language override. */
     private fun str(resId: Int, vararg args: Any): String =
         PrismLocale.wrap(getApplication()).getString(resId, *args)
 
+    /**
+     * Failures go through the one presenter and its persistent carrier; [setFeedback] is for progress
+     * and success. A retry runs on this view model and leaves the card when the view model ends.
+     */
+    private fun reportFailure(failure: Failure, subject: String? = null, retry: (() -> Unit)? = null) {
+        FailureCenter.report(getApplication(), failure, subject,
+            retry = retry?.let { FailureRetry(viewModelScope.coroutineContext.job, it) })
+    }
+
+    /** Progress and success sentences: the app's one feedback channel (no copy kept in the screen state). */
     private fun setFeedback(message: String, isError: Boolean) {
-        val current = _uiState.value
-        if (current != null) {
-            _uiState.value = current.copy(feedbackMessage = message, feedbackIsError = isError)
-        } else {
-            // state not yet loaded; create a minimal placeholder — level Neutral, never green
-            // for an unknown state.
-            _uiState.value = SettingsUiModel(
-                modeTitle = "", modeBody = "", level = PrismLevel.Neutral,
-                profileOwnerReady = false,
-                normalMode = SettingsModeRow("", "", "", false),
-                shizukuAdbMode = SettingsModeRow("", "", "", false),
-                rootMode = SettingsModeRow("", "", "", false),
-                feedbackMessage = message,
-                feedbackIsError = isError,
-                selectedMode = capRepo.selectedMode.value,
-            )
-        }
         AppFeedbackBus.emit(ActionFeedback(message, isError))
     }
 

@@ -233,7 +233,7 @@ private fun SetupErrorDialog(
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.prism_setup_error_title)) },
+        title = { Text(stringResource(state.titleRes)) },
         text = { Text(message) },
         confirmButton = {
             Column(horizontalAlignment = Alignment.End) {
@@ -245,6 +245,17 @@ private fun SetupErrorDialog(
                         onExtraAction(R.string.button_setup_try_provision_anyway)
                     }) {
                         Text(stringResource(R.string.button_setup_try_provision_anyway))
+                    }
+                }
+                if (state.privilegedCreate) {
+                    // Two buttons, each naming its channel: the app never chooses for the user.
+                    listOf(R.string.button_setup_space_shizuku, R.string.button_setup_space_root).forEach { action ->
+                        PrismTextButton(onClick = {
+                            onExtraAction(action)
+                            onDismiss()
+                        }) {
+                            Text(stringResource(action))
+                        }
                     }
                 }
                 val extra = state.extraActionRes

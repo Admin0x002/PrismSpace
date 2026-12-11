@@ -22,9 +22,14 @@ import com.yzddmr6.prismspace.controller.LegacyClonePrefs;
 import com.yzddmr6.prismspace.mobile.BuildConfig;
 import com.yzddmr6.prismspace.mobile.R;
 import com.yzddmr6.prismspace.prism.compose.host.PrismComposeHostFragment;
+import com.yzddmr6.prismspace.prism.compose.nav.OneShotSignalKt;
+import com.yzddmr6.prismspace.prism.compose.nav.ShellEntryKt;
+import com.yzddmr6.prismspace.prism.compose.nav.WhenResumedKt;
+import com.yzddmr6.prismspace.prism.compose.space.MainUiPresence;
 import com.yzddmr6.prismspace.prism.compose.space.SpaceStateRepository;
 import com.yzddmr6.prismspace.setup.SetupActivity;
 import com.yzddmr6.prismspace.space.SpaceState;
+import com.yzddmr6.prismspace.util.CredentialStorage;
 import com.yzddmr6.prismspace.util.DeviceAdmins;
 import com.yzddmr6.prismspace.util.DevicePolicies;
 import com.yzddmr6.prismspace.util.Loopers;
@@ -44,6 +49,12 @@ public class MainActivity extends FragmentActivity {
 
 	@Override protected void onCreate(final Bundle savedInstanceState) {
 		super.onCreate(savedInstanceState);
+		// directBootAware, but every route below (space state, settings, ledgers, setup) depends on
+		// credential-encrypted storage: a locked user gets no UI rather than a crash.
+		if (CredentialStorage.skipWhenLocked(this, "main_activity")) {
+			finish();
+			return;
+		}
 		if (! Users.isParentProfile()) {
 			if (new DevicePolicies(this).isProfileOwner()) {    // Should generally not run in profile, unless the managed profile provision is interrupted or manually provision is not complete.
 				onCreateInProfile();
@@ -51,6 +62,12 @@ public class MainActivity extends FragmentActivity {
 				} else startSetupWizard();
 			return;
 		}
+		// The shell's session: cross-page requests issued from now on belong to it and end with it.
+		OneShotSignalKt.getShellSession().begin();
+		mSessionBegun = true;
+		// Automatic behaviour may only act while this UI is resumed; it reads this activity's lifecycle.
+		MainUiPresence.attach(this);
+		if (savedInstanceState == null) ShellEntryKt.consumeShellIntent(getIntent());
 		mIsDeviceOwner = new DevicePolicies(this).isProfileOrDeviceOwnerOnCallingUser();
 		// Restored fragments attach during onStart. Their container must exist before asynchronous
 		// profile discovery returns, otherwise a theme/language recreation leaves an unattached view.
@@ -98,9 +115,18 @@ public class MainActivity extends FragmentActivity {
 	@Override protected void onNewIntent(final Intent intent) {
 		super.onNewIntent(intent);
 		setIntent(intent);
+		if (mSessionBegun) ShellEntryKt.consumeShellIntent(intent);
 		// Launcher taps on a running task land here. Do NOT signal reset-to-Home — that would
 		// override the last visited tab. The signal only fires on fresh MainActivity creation
 		// (see startMainUi below, gated on savedInstanceState == null).
+	}
+
+	@Override protected void onDestroy() {
+		if (mSessionBegun) {
+			mSessionBegun = false;
+			OneShotSignalKt.getShellSession().end(isChangingConfigurations());
+		}
+		super.onDestroy();
 	}
 
 	@Override protected void onPostResume() {
@@ -155,10 +181,14 @@ public class MainActivity extends FragmentActivity {
 		performOverallAnalyticsIfNeeded();
 	}
 
+	/** Follows the initial space-state wait: only while this activity is in front, else when the user is back (design D7). */
 	private void startSetupWizard() {
-		startActivity(new Intent(this, SetupActivity.class));
-		performOverallAnalyticsIfNeeded();
-		finish();
+		WhenResumedKt.whenResumed(this, "setup_wizard", () -> {
+			startActivity(new Intent(this, SetupActivity.class));
+			performOverallAnalyticsIfNeeded();
+			finish();
+			return kotlin.Unit.INSTANCE;
+		});
 	}
 
 	private void performOverallAnalyticsIfNeeded() {
@@ -172,6 +202,7 @@ public class MainActivity extends FragmentActivity {
 
 	private boolean mIsDeviceOwner;
 	private boolean mMainUiStarted;
+	private boolean mSessionBegun;
 	private boolean mMainUiPending;
 	private Bundle mPendingMainUiState;
 

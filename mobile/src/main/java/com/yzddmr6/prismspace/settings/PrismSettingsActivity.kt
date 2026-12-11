@@ -6,16 +6,12 @@ import android.content.Intent
 import android.content.Intent.ACTION_BOOT_COMPLETED
 import android.content.Intent.ACTION_MY_PACKAGE_REPLACED
 import android.os.Bundle
-import android.os.UserManager
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import com.yzddmr6.prismspace.PrismNameManager
-import com.yzddmr6.prismspace.analytics.DiagnosticLog
-import com.yzddmr6.prismspace.notification.NotificationPermissionPrompt
 import com.yzddmr6.prismspace.settings.profile.PrismProfileEntryScreen
 import com.yzddmr6.prismspace.shuttle.ShuttleProvider
-import com.yzddmr6.prismspace.shortcut.PrismAppShortcut
+import com.yzddmr6.prismspace.util.CredentialStorage
 import com.yzddmr6.prismspace.util.DevicePolicies
 import com.yzddmr6.prismspace.util.PrismLocale
 import com.yzddmr6.prismspace.util.Users
@@ -28,9 +24,12 @@ import com.yzddmr6.prismspace.util.enableComponent
  * LAUNCHER activity in the managed profile. This activity serves three roles:
  *
  *   1. Required visible icon for ProfileOwner (system constraint)
- *   2. Ownership marker: enabled only when provisioning completes, read from the parent
- *      side by `ProfileOwnershipEvidenceCollector` via `Modules.ACTIVITY_PROFILE_SETTINGS_ENTRY`
- *      (this class name; asserted equal in `PrismSettingsActivityEnablerTest`)
+ *   2. Ownership marker: enabled whenever PrismSpace is this profile's owner ([Enabler], on
+ *      USER_INITIALIZE / MY_PACKAGE_REPLACED / BOOT_COMPLETED, and by provisioning), read from the
+ *      parent side by `ProfileOwnershipEvidenceCollector` via `Modules.ACTIVITY_PROFILE_SETTINGS_ENTRY`
+ *      (this class name; asserted equal in `PrismSettingsActivityEnablerTest`). It means "ours and
+ *      the entry is reachable", NOT "provisioning complete": that is the profile's own named fact
+ *      (`ProvisionProgress.provisioningComplete`, asked over the bridge). Any app update lights it.
  *   3. UX entry point — tapping shows a Compose status page and offers a "返回主空间"
  *      cross-profile bounce (best-effort)
  *
@@ -42,35 +41,24 @@ class PrismSettingsActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // This activity is direct-boot aware, so Android can start it inside a CE-locked profile.
-        // Nothing it renders can work before the profile's credential-encrypted storage is unlocked,
-        // and reading that storage throws. Finish instead of failing in the profile's process.
-        if (!isProfileUnlocked()) {
-            Log.i(TAG, "profile entry skipped: credential-encrypted storage is locked")
-            DiagnosticLog.i(TAG, "profile entry skipped user=${Users.currentId()} reason=ce_locked")
+        // directBootAware so the Shuttle bootstrap below works while this user is locked. Everything
+        // else here (entry screen ledgers) needs credential-encrypted storage, so a locked user only
+        // gets the CE-free bootstrap. Opening this page asks for no permission: the notification row
+        // on the screen asks only when the user taps it.
+        if (CredentialStorage.skipWhenLocked(this, "profile_entry")) {
+            if (! Users.isParentProfile()) initializeProfileBridge()
             finish()
             return
         }
-        // Sync this profile's display name back to the parent so parent-side UI
-        // shows the renamed value promptly.
-        if (! Users.isParentProfile()) {
-			if (PrismAppShortcut.launchPendingInProfile(this)) {
-				finish()
-				return
-			}
-			NotificationPermissionPrompt.requestOnce(this)
-            runCatching { ShuttleProvider.initializeFromProfileForeground(this) }
-                .onFailure { Log.w(TAG, "Shuttle foreground initialize failed", it) }
-            runCatching { PrismNameManager.syncNameToParentProfile(this) }
-                .onFailure { Log.w(TAG, "syncNameToParentProfile failed", it) }
-        }
+        if (! Users.isParentProfile()) initializeProfileBridge()
         setContent { PrismProfileEntryScreen() }
     }
 
-    /** This profile's own CE state; unknown or unavailable runtime reads optimistically keep the entry. */
-    private fun isProfileUnlocked(): Boolean = runCatching {
-        getSystemService(UserManager::class.java)?.isUserUnlocked ?: true
-    }.getOrDefault(true)
+    /** CE-free: Shuttle grants only. */
+    private fun initializeProfileBridge() {
+        runCatching { ShuttleProvider.initializeFromProfileForeground(this) }
+            .onFailure { Log.w(TAG, "Shuttle foreground initialize failed", it) }
+    }
 
     /**
      * One-time enabler that runs on USER_INITIALIZE / MY_PACKAGE_REPLACED in managed profile.

@@ -1,8 +1,8 @@
 package com.yzddmr6.prismspace.prism.compose.component
 
+import com.yzddmr6.prismspace.prism.failure.failureSentence
 import android.app.Activity
 import android.content.Context
-import android.util.Log
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -28,8 +28,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.viewmodel.compose.viewModel
-import com.yzddmr6.prismspace.controller.PrismAppClones
 import com.yzddmr6.prismspace.mobile.R
 import com.yzddmr6.prismspace.prism.compose.theme.PrismSpacing
 import com.yzddmr6.prismspace.prism.compose.vm.SpaceRow
@@ -38,13 +36,12 @@ import com.yzddmr6.prismspace.prism.compose.vm.SpaceViewModel
 import com.yzddmr6.prismspace.prism.compose.vm.ActionFeedback
 import com.yzddmr6.prismspace.prism.compose.vm.AppFeedbackBus
 import com.yzddmr6.prismspace.prism.compose.vm.SpaceActionGate
+import com.yzddmr6.prismspace.prism.compose.vm.prismResolver
 import com.yzddmr6.prismspace.prism.compose.vm.AppLaunchability
 import com.yzddmr6.prismspace.prism.compose.vm.DualFreezeAction
 import com.yzddmr6.prismspace.prism.compose.vm.SystemMembershipAction
 import com.yzddmr6.prismspace.prism.compose.vm.dualFreezeAction
 import com.yzddmr6.prismspace.prism.compose.vm.systemMembershipAction
-import com.yzddmr6.prismspace.prism.service.FileBridgeService
-import com.yzddmr6.prismspace.prism.ui.PrismAppsViewModel
 import com.yzddmr6.prismspace.shortcut.PrismAppShortcut
 import kotlinx.coroutines.launch
 
@@ -72,13 +69,13 @@ fun AppActionSheet(
     vm: SpaceViewModel,
     uninstallEntry: SpaceActionGate,
     installEntry: SpaceActionGate,
+    freezeEntry: SpaceActionGate,
     onDismiss: () -> Unit,
     onJumpDual: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
-    val prismAppsVm: PrismAppsViewModel = viewModel()
-    val activity = LocalContext.current as? androidx.fragment.app.FragmentActivity
+    val activity = LocalContext.current as? Activity
 
     fun dismiss() {
         scope.launch { sheetState.hide() }.invokeOnCompletion { onDismiss() }
@@ -128,13 +125,15 @@ fun AppActionSheet(
                     }
                 }
 
+                // Information rows: rendered disabled and not clickable (no click, no ripple).
                 if (row.launchability == AppLaunchability.NoLauncherEntry && !row.policyHidden) {
                     SheetAction(
                         icon = PrismIcons.Info,
                         title = stringResource(R.string.lz_vm_chip_no_ui),
                         subtitle = stringResource(R.string.lz_app_no_launcher_entry),
                         enabled = false,
-                    ) {}
+                        onClick = null,
+                    )
                 }
 
                 if (!row.policyHidden) when (dualFreezeAction(row)) {
@@ -144,11 +143,25 @@ fun AppActionSheet(
                         title = stringResource(R.string.lz_app_freeze),
                         subtitle = stringResource(R.string.dialog_critical_app_kept_available),
                         enabled = false,
-                    ) {}
+                        onClick = null,
+                    )
+                    // The result is shown by the screen (success feedback or the failure presenter).
+                    // Gated on dual-space usability like uninstall: a blocked tap shows the reason.
                     DualFreezeAction.Freeze, DualFreezeAction.Unfreeze -> SheetAction(
                         icon = if (paused) PrismIcons.Sun else PrismIcons.Snow,
                         title = if (paused) stringResource(R.string.lz_app_unfreeze) else stringResource(R.string.lz_app_freeze),
+                        // The first place freezing is offered says what it means.
+                        subtitle = when {
+                            !freezeEntry.enabled -> failureSentence(context, freezeEntry.failure)
+                            paused -> null
+                            else -> stringResource(R.string.lz_app_freeze_subtitle)
+                        },
+                        enabled = freezeEntry.enabled,
                     ) {
+                        if (!freezeEntry.enabled) {
+                            freezeEntry.failure?.let { vm.reportFailure(it) }
+                            return@SheetAction
+                        }
                         dismiss()
                         vm.setFrozen(row.pkg, !paused)
                     }
@@ -161,16 +174,16 @@ fun AppActionSheet(
                         title = stringResource(R.string.lz_app_create_shortcut),
                     ) {
                         dismiss()
-                        vm.appFor(row.pkg, SpaceSegment.Dual)?.let { app ->
-                            PrismAppShortcut.requestPin(context, app)
-                        }
+                        vm.pinShortcut(context, row.pkg, row.label)
                     }
                 }
 
                 // App info unhides first; for a policy-hidden package that would bypass the policy.
+                // On a frozen clone the entry says so up front; a failed unfreeze is presented.
                 if (!row.policyHidden) SheetAction(
                     icon = PrismIcons.Gear,
                     title = stringResource(R.string.lz_app_app_info),
+                    subtitle = if (paused) stringResource(R.string.lz_app_app_info_frozen_subtitle) else null,
                 ) {
                     dismiss()
                     vm.openSystemSettings(row.pkg, SpaceSegment.Dual)
@@ -200,7 +213,7 @@ fun AppActionSheet(
                 if (!row.system) SheetAction(
                     icon = PrismIcons.Trash,
                     title = stringResource(R.string.lz_app_uninstall_clone),
-                    subtitle = if (uninstallEntry.enabled) null else uninstallEntry.guidance,
+                    subtitle = if (uninstallEntry.enabled) null else failureSentence(context, uninstallEntry.failure),
                     danger = true,
                     enabled = uninstallEntry.enabled,
                 ) {
@@ -208,7 +221,7 @@ fun AppActionSheet(
                     // fires no uninstall request (fail closed; the request itself is re-checked
                     // against fresh usability inside vm.remove).
                     if (!uninstallEntry.enabled) {
-                        uninstallEntry.guidance?.let(vm::reportTransientError)
+                        uninstallEntry.failure?.let { vm.reportFailure(it) }
                         return@SheetAction
                     }
                     dismiss()
@@ -239,7 +252,7 @@ fun AppActionSheet(
 
                 if (!row.cloneStateKnown) {
                     SheetAction(icon = PrismIcons.Info, title = stringResource(R.string.lz_space_detail_unknown),
-                        subtitle = stringResource(R.string.lz_space_cached_list), enabled = false) {}
+                        subtitle = stringResource(R.string.lz_space_cached_list), enabled = false, onClick = null)
                 } else if (row.cloned) {
                     SheetAction(
                         icon = PrismIcons.Grid,
@@ -252,33 +265,25 @@ fun AppActionSheet(
                     SheetAction(
                         icon = PrismIcons.Add,
                         title = stringResource(R.string.lz_app_continue_install),
-                        subtitle = if (installEntry.enabled) null else installEntry.guidance,
+                        subtitle = if (installEntry.enabled) null else failureSentence(context, installEntry.failure),
                         enabled = installEntry.enabled,
                     ) {
                         // Pending-install gate: the 待安装 record stays untouched; a blocked tap only
                         // surfaces the state guidance and fires no install flow.
                         if (!installEntry.enabled) {
-                            installEntry.guidance?.let(vm::reportTransientError)
+                            installEntry.failure?.let { vm.reportFailure(it) }
                             return@SheetAction
                         }
                         dismiss()
-                        if (activity != null) {
-                            val result = FileBridgeService().openProfileInstallEntry(activity)
-                            if (!result.success) AppFeedbackBus.emit(ActionFeedback(result.message, true))
-                        }
+                        if (activity != null) vm.openInstallEntry(activity)
                     }
                 } else {
                     SheetAction(
                         icon = PrismIcons.Add,
                         title = stringResource(R.string.lz_app_clone_to_dual_space),
                     ) {
-                        Log.i(TAG, "Main action clone tapped pkg=${row.pkg} activity=${activity != null}")
                         dismiss()
-                        val app = vm.appFor(row.pkg, SpaceSegment.Main)
-                        Log.i(TAG, "Main action clone app lookup pkg=${row.pkg} found=${app != null}")
-                        if (app != null && activity != null) {
-                            PrismAppClones(activity, prismAppsVm, app, onCloneStateChanged = vm::refresh).request()
-                        }
+                        vm.requestClone(row.pkg)
                     }
                 }
             }
@@ -288,8 +293,6 @@ fun AppActionSheet(
     }
 }
 
-private const val TAG = "Prism.ActionSheet"
-
 @Composable
 private fun SheetAction(
     icon: ImageVector,
@@ -297,7 +300,8 @@ private fun SheetAction(
     subtitle: String? = null,
     danger: Boolean = false,
     enabled: Boolean = true,
-    onClick: () -> Unit,
+    /** null = an information row: nothing happens on tap, so it is not clickable at all. */
+    onClick: (() -> Unit)?,
 ) {
     val contentColor = (if (danger) MaterialTheme.colorScheme.error
                         else MaterialTheme.colorScheme.onSurface)
@@ -309,7 +313,7 @@ private fun SheetAction(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = 20.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

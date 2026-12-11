@@ -23,13 +23,27 @@ class BridgeProtocolContractTest {
             FakeFileBridgePort,
             FakeAppListPort,
             FakeShortcutPort,
-            FakeInstallerPort,
         )
 
         assertTrue(handlers.missing().isEmpty())
-        assertTrue(handlers.missing(requireInstaller = true).isEmpty())
-        assertTrue(handlers.copy(installer = null).missing().isEmpty())
-        assertEquals(listOf("installer"), handlers.copy(installer = null).missing(requireInstaller = true))
+    }
+
+    @Test fun everyOperationFamilyIsRequired() {
+        val handlers = BridgeHandlers(
+            FakeAppControlPort,
+            FakeFileBridgePort,
+            FakeAppListPort,
+            FakeShortcutPort,
+        )
+
+        assertEquals(listOf("app_control"), handlers.copy(appControl = null).missing())
+        assertEquals(listOf("file_bridge"), handlers.copy(fileBridge = null).missing())
+        assertEquals(listOf("app_list"), handlers.copy(appList = null).missing())
+        assertEquals(listOf("shortcut"), handlers.copy(shortcut = null).missing())
+        assertEquals(
+            listOf("app_control", "file_bridge", "app_list", "shortcut"),
+            BridgeHandlers(null, null, null, null).missing(),
+        )
     }
 
     @Test fun commandPayloadsCannotCarryExecutableOrIntentTargets() {
@@ -148,7 +162,7 @@ class BridgeProtocolContractTest {
         assertTrue(dispatcher.contains("Users.vendorCloneProfilePresence(context)"))
     }
 
-    @Test fun removedFileCommandsStayRemoved() {
+    @Test fun removedCommandsStayRemoved() {
         val ids = BridgeCommandCatalog.all.map { it.id }.toSet()
         listOf(
             "file.query_latest_visible_image",
@@ -158,25 +172,35 @@ class BridgeProtocolContractTest {
             "file.delete_per_app_share_marker",
             // Cross-space open/share is forwarded by the system intent forwarder, never parked in a mailbox.
             "file.queue_transfer_open",
+            // The installer module and its package-restart notification are gone with the module.
+            "installer.notify_package_restarted",
+            // App-control commands that lost their last sender.
+            "app.ensure_hidden_state",
+            "app.set_many_suspended",
+            // The parent-side per-profile name store has no reader since the dual space is single.
+            "space.save_profile_name",
+            // Opening a clone is one main-side opener; the profile-side launch and the pending-launch store are gone.
+            "app.unfreeze_and_launch",
+            "shortcut.prepare_profile_launch",
+            "shortcut.cancel_profile_launch",
         ).forEach { removed -> assertFalse("$removed must not come back", removed in ids) }
-        assertEquals(listOf(CrossProfileForwardingKind.ProfileDownloads), CrossProfileForwardingKind.entries.toList())
+        assertEquals(
+            listOf(CrossProfileForwardingKind.ProfileDownloads, CrossProfileForwardingKind.AppLaunch),
+            CrossProfileForwardingKind.entries.toList(),
+        )
     }
 
     private object FakeAppControlPort : AppControlPort {
         override fun setAppFrozen(context: Context, packageName: String, frozen: Boolean) = true
-        override fun ensureAppHiddenState(context: Context, packageName: String, hidden: Boolean) = true
         override fun setPackageSuspended(context: Context, packageName: String, suspended: Boolean) = true
-        override fun setPackagesSuspended(
-            context: Context,
-            packageNames: List<String>,
-            suspended: Boolean,
-        ) = emptyArray<String>()
         override fun setPackagesFrozen(
             context: Context,
             packageNames: List<String>,
             frozen: Boolean,
         ) = emptyArray<String>()
         override fun ensureAppFreeToLaunch(context: Context, packageName: String) = ""
+        override fun registerLaunchRelay(context: Context, nonce: String, packageName: String, entryAction: String?) = true
+        override fun awaitLaunchRelay(context: Context, nonce: String) = "started"
     }
 
     private object FakeFileBridgePort : FileBridgePort {
@@ -225,27 +249,10 @@ class BridgeProtocolContractTest {
     }
 
     private object FakeShortcutPort : ShortcutPort {
-        override fun prepareProfileLaunch(
-            context: Context,
-            packageName: String,
-            action: String?,
-            dataUri: String?,
-            categories: List<String>,
-        ) = true
-        override fun cancelProfileLaunch(context: Context) = Unit
         override fun updateAll(context: Context, dynamicLabel: Boolean) = true
         override fun removeInParent(context: Context, packageName: String, profileUserId: Int) = true
         override fun refreshInParent(context: Context, packageName: String, profileUserId: Int) = true
         override fun queryDynamicLabelEnabled(context: Context) = true
-    }
-
-    private object FakeInstallerPort : InstallerPort {
-        override fun notifyPackageRestarted(
-            context: Context,
-            packageName: String,
-            uid: Int,
-            uptimeMillis: Long,
-        ) = true
     }
 
     private fun sampleProfileApp(packageName: String) = ProfileAppEntry(
@@ -260,6 +267,10 @@ class BridgeProtocolContractTest {
         sourceDir = null,
         publicSourceDir = null,
         splitSourceDirs = emptyList(),
+        launcherEntry = null,
+        policyHidden = null,
+        entryAction = null,
+        policyEnabled = null,
     )
 
     private companion object {
